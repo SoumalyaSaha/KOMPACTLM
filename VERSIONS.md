@@ -74,7 +74,12 @@ Per §5 rule 10 and §11 step 1.
 | CMake (SDK) | `cmake;3.22.1` | **installed** |
 | Ninja | bundled with the SDK CMake package | **installed** |
 | platform-tools | 37.0.3 | **installed** |
-| AGP / Gradle / Kotlin | to be pinned in M1 after resolving versions against compileSdk 36 | pending |
+| AGP | **8.13.2** (last stable 8.x; deliberately not 9.x) | pinned in `android-app/build.gradle.kts` |
+| Gradle | **8.14.3** (wrapper) | pinned in `gradle/wrapper/gradle-wrapper.properties` |
+| Kotlin | **2.2.20** | pinned in `android-app/build.gradle.kts` |
+| JDK | **17.0.21.1** (Temurin, `D:\Android\jdk17`) | pinned via `JAVA_HOME` |
+| **llama.cpp commit** | **`1579b02545274244eb159d204218d8dfab37baf0` (tag `v1.1.1`)** | git submodule at `core-native/llama.cpp` |
+| CMake used by Gradle | 3.22.1 (`externalNativeBuild.cmake.version`) | pinned in `app/build.gradle.kts` |
 | **llama.cpp commit** | to be pinned as a submodule in M1 | pending |
 | `abiFilters` | `arm64-v8a` only | M1 |
 | min/target SDK | `minSdk 28`, `targetSdk 36` | M1 |
@@ -102,3 +107,28 @@ HF `lfs.oid` from the tree API matches those sha256 values; the HTTP `ETag` head
 run non-interactively (with or without `stdbuf`), although `--version`/`-h` and `llama-bench`
 and `llama-server` all print normally. S0 therefore measures generation through `llama-server`
 + `POST /completion`, which also gives a stable PID for RSS/fault sampling.
+
+---
+
+## 5. M1 build facts (recorded, not aspirational)
+
+| Item | Value |
+|---|---|
+| llama.cpp submodule | `core-native/llama.cpp` @ `1579b02545274244eb159d204218d8dfab37baf0` (tag `v1.1.1`) |
+| Native flags (debug build) | `-O3 -g -DNDEBUG`, `-march=armv8.2-a+dotprod+fp16`, `-Wl,-z,max-page-size=16384` |
+| C++ runtime | static — `NEEDED` = `libm.so`, `libdl.so`, `libc.so` only |
+| `.so` size | 56.14 MiB unstripped · **6,930,016 B** packaged |
+| `.so` LOAD alignment | `0x4000` on all three segments |
+| Debug APK | 9,406,485 B |
+| First cold build | 2 m 35 s |
+| Clean build, cache warm | 49.5 s |
+| Runtime version string | `{"v":1,"llama":"1.1.1","system":"CPU : NEON = 1 | ARM_FMA = 1 | FP16_VA = 1 | DOTPROD = 1 | LLAMAFILE = 1 | REPACK = 1 | "}` |
+
+`REPACK = 1` matches the S0 binary's behaviour (weight repacking compiled in), so the S0 anon-memory
+figures remain representative of the app build. `LLAMA_BUILD_IS_DEV=OFF` keeps the version string
+equal to the pinned tag.
+
+**Toolchain trap found:** AGP 8.13.2's default build-tools is **35.0.0**, and it silently installed
+and used that during the first build even though 36.0.0 was already present. `buildToolsVersion`
+is now pinned to `36.0.0` explicitly. This is the §4 "don't let the build auto-pick" rule applied
+to build-tools, not just NDK.

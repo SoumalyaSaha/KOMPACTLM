@@ -1,7 +1,7 @@
 # HANDOFF.md — Universal Offline LLM Engine
 
 **Last updated:** 2026-12-11
-**Current milestone:** S0 complete (PASS) — M1 not started.
+**Current milestone:** M1 complete — M2 not started.
 **Owner of this track:** engine (Track E, BUILD_SPEC §12B). UI screens are Track U and out of scope here.
 
 ---
@@ -14,8 +14,9 @@
 | MemTotal (8 GB variant confirmed) | **7,591,252 kB = 7.24 GiB** |
 | Control 0.5B Q4_K_M | **34.0 tok/s** decode, 795 MiB peak RSS |
 | 7B negative control (`-lm none`) | **Killed during load** — MemAvailable collapsed to 163 MB |
+| **M1 build chain** | **DONE** — APK installs and logs `llama 1.1.1`, NEON+DOTPROD+FP16, 16 KB-aligned `.so`, `-O3` |
 | Test device | realme 14 Pro Lite 5G (RMX3990), Snapdragon 7s Gen 2, Android 16 |
-| Toolchain | SDK 36 / NDK 29.0.14206865 / CMake 3.22.1 installed; Gradle+AGP+llama.cpp pin pending (M1) |
+| Toolchain | SDK 36 / build-tools 36.0.0 / NDK 29.0.14206865 / CMake 3.22.1 / AGP 8.13.2 / Gradle 8.14.3 / Kotlin 2.2.20 / JDK 17 |
 
 **Meaning for the product:** the mmap claim is real on this device class, and the resident-fraction
 cliff in §6.4 is reproduced almost exactly (62 % resident → 0.2 tok/s). A 7B on this phone is
@@ -202,27 +203,108 @@ Still to pin in M1: AGP, Gradle, Kotlin, llama.cpp commit.
    Do it in M3, not now.
 2. **`llama-cli` silence** in the Termux package is unexplained; harmless for S0, but if the M1
    build shows the same behaviour it means something real (log sink / buffering) and must be
-   understood before shipping logging.
+   understood before shipping logging. *(M1 app logging is fine — this quirk does not reproduce.)*
 3. **No sustained/thermal run yet.** M2's acceptance requires sustained (not burst) tok/s after
    1–2 min. The 0.5B number above is a burst figure.
 4. **Storage-location benchmark (three-way)** is an M2 acceptance item, not done.
 5. **`/proc/self/io` readability inside the *app*** is still unverified (M3). It read fine from
    Termux today, which is a good sign but not the same uid/SELinux domain.
+6. **In-app tok/s is not measurable yet** — M1 exposes only `version()`; generation arrives in M2.
+   S0's device numbers are the baseline until then.
 
 ---
 
-## 4. Next: M1 (workspace and build chain)
+## 4. M1 — workspace and build chain (DONE)
 
-Per §12, M1 does not start until S0 passes — **S0 has passed**, so M1 is unblocked. Order:
+### 4.1 What exists now
 
-1. Create the §3 repo layout: `core-native/` (llama.cpp submodule at a pinned commit + `jni/` +
-   `CMakeLists.txt`), `android-app/` (Gradle, app module, `Native` class, debug-only
-   `SmokeTestReceiver`).
-2. Pin AGP / Gradle / Kotlin / JDK 17; record in VERSIONS.md; do not bump later.
-3. Build llama.cpp for `arm64-v8a` in **Release `-O3`** with fp16 enabled, `c++_static`.
-4. JNI `version()` first; minimal app that loads the library and logs the version.
-5. Acceptance evidence for HANDOFF: host JVM tests, `assembleDebug` APK, version in logcat,
-   `llvm-readelf` LOAD alignment + `zipalign -c -P 16`, `build.ninja` showing `-O3`, `.so` size,
-   and first clean native wall time.
-6. Then §11 step 4's remaining item: try upstream's `llama.android` example as the starting
-   point before writing any custom JNI beyond `version()`.
+```
+universal-llm/
+├─ BUILD_SPEC.md  HANDOFF.md  VERSIONS.md  README.md
+├─ core-native/
+│  ├─ llama.cpp/          submodule, pinned v1.1.1 (1579b025)
+│  ├─ jni/universal_llm.cpp
+│  ├─ CMakeLists.txt
+│  └─ SCHEMAS.md
+└─ android-app/
+   ├─ settings.gradle.kts  build.gradle.kts  gradle.properties  local.properties (untracked)
+   ├─ gradlew / gradlew.bat / gradle/wrapper
+   └─ app/
+      ├─ build.gradle.kts  proguard-rules.pro
+      └─ src/main/{AndroidManifest.xml, java/com/universalllm/app/{Native.kt, MainActivity.kt,
+                    engine/Utf8Accumulator.kt}}
+         src/test/java/com/universalllm/app/engine/Utf8AccumulatorTest.kt
+```
+
+`MainActivity` is a placeholder that prints the JNI payload — the real screens are Track U.
+
+### 4.2 Acceptance evidence (§12 M1)
+
+| Acceptance item | Result | Evidence |
+|---|---|---|
+| Host JVM unit tests pass | **PASS 7/7** | `Utf8AccumulatorTest`: `tests="7" failures="0" errors="0"` |
+| Native library builds for arm64-v8a | **PASS** | `lib/arm64-v8a/libuniversal_llm.so`, 56.14 MiB unstripped, 6,930,016 B packaged |
+| `./gradlew assembleDebug` yields an APK | **PASS** | `app-debug.apk`, 9,406,485 B |
+| Installed app logs the engine version | **PASS** | see logcat below |
+| `.so` is 16 KB-page aligned | **PASS** | all three `LOAD` segments `Align 0x4000`; `zipalign -c -P 16` exit 0 |
+| Release-native check | **PASS** | `build.ninja` `FLAGS … -O3 -g -DNDEBUG`, `-march=armv8.2-a+dotprod+fp16`, `-Wl,-z,max-page-size=16384` |
+| Static C++ runtime (§4) | **PASS** | `NEEDED` = `libm.so`, `libdl.so`, `libc.so` only — no `libc++_shared.so` |
+
+Runtime proof, `adb logcat -s ULLM`:
+
+```
+12-11 02:49:14.125 13928 13928 I ULLM : engine version:
+{"v":1,"llama":"1.1.1","system":"CPU : NEON = 1 | ARM_FMA = 1 | FP16_VA = 1 |
+ DOTPROD = 1 | LLAMAFILE = 1 | REPACK = 1 | "}
+```
+
+`primaryCpuAbi=arm64-v8a` confirmed via `pm dump`.
+
+Build times on this PC (Windows, 8 logical cores):
+
+| Build | Wall time |
+|---|---|
+| First cold build (empty tree, CMake configure + full native compile) | **2 m 35 s** |
+| `clean` + deleted `.cxx`, Gradle build cache warm | 49.5 s |
+
+The 2 m 35 s figure is the honest "first clean native wall time"; the 49.5 s one is a cache hit.
+
+### 4.3 Decisions made during M1
+
+- **llama.cpp pinned to v1.1.1**, the same version the S0 measurements used, so S0 evidence
+  applies directly to the app build. `LLAMA_BUILD_IS_DEV=OFF` so the runtime reports `1.1.1`
+  rather than `1.1.1-dev`.
+- **NDK 29.0.14206865** (not 27.2): 16 KB alignment is the default there, and the explicit
+  `max-page-size=16384` link flag keeps the requirement visible even if the toolchain changes.
+- **AGP 8.13.2, not 9.x**: 8.13 is the last stable 8.x line, supports compileSdk 36, and avoids
+  unnecessary 9.x migration risk on day one. Pinned, not bumped.
+- **`buildToolsVersion = "36.0.0"`** set explicitly. Without it AGP silently installed and used
+  build-tools **35.0.0** — exactly the "don't let the build auto-pick" failure §4 warns about.
+- **No AndroidX / no Compose in the engine module.** The placeholder activity is framework-only;
+  UI dependencies belong to Track U.
+- **`Utf8Accumulator` added with host tests** because §6.5/§15 require buffering split multi-byte
+  UTF-8 across token pieces, and M1's "host unit tests pass" gate needs real logic to test.
+  It will be used by `generate()` in M2.
+
+### 4.4 Caveats carried forward
+
+- The `.so` is 56 MiB unstripped / 6.9 MiB packaged. If M5 needs a smaller APK, strip and/or
+  disable unused quant kernels — do not do it before the engine is complete.
+- 16 KB alignment was verified structurally; this device boots with **4 KB pages**, so a true
+  16 KB-page runtime test is not possible here (recorded in VERSIONS §2).
+
+---
+
+## 5. Next: M2 (GGUF inspector, engine, eject)
+
+Per §12 M2:
+
+1. Implement §6.1 (incremental GGUF parser) + §6.2 (classifier) in Kotlin with host tests on
+   truncated/split/array-valued fixtures; `inspectLocal`.
+2. Implement §6.5: `loadModel`, chat with the embedded template (ChatML fallback), KV-prefix
+   reuse, context-shift, sampler chain, streaming via `TokenSink` with UTF-8 buffering,
+   atomic cancel, idempotent eject **plus allocator purge**.
+3. Debug-only `SmokeTestReceiver` (§10) so the whole path runs without UI.
+4. Acceptance: parser `NeedMore` progression and tensor-size sum; SMOKE generates on the phone;
+   load→eject ×10 with no RSS growth and measured eject time; three-way storage benchmark;
+   sustained tok/s.
