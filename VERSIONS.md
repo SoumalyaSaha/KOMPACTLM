@@ -1,0 +1,104 @@
+# VERSIONS.md — pinned toolchain, device baseline, route decision
+
+Created: 2026-12-11. **Do not bump any pin mid-project** (BUILD_SPEC §4).
+
+---
+
+## 1. Route decision (recorded before M1, per BUILD_SPEC §1)
+
+**Route B: Kotlin + JNI straight to llama.cpp.** Chosen. Reasons recorded:
+
+- The feasibility research found Route B is the path every comparable solo project took; it
+  roughly halves the project (~150–250 h vs 300–510 h).
+- It avoids the "native-debug wall" (first SIGSEGV/tombstone with no readable error), the
+  highest abandonment risk for a solo developer without prior Rust/JNI/NDK experience.
+- All differentiators (planner, AutoFit, guardrails, HUD) live in Kotlin either way, so the
+  route choice does not touch them.
+- Route A (Rust core via `llama-cpp-2`) is explicitly **deferred** and not started.
+
+Consequences accepted: the native layer is llama.cpp's own C API behind a thin JNI wrapper,
+starting from upstream's `llama.android` example. `parseGgufPrefix`, `inspectLocal`,
+`profileDevice`, `plan`, `telemetry` are implemented in Kotlin; only `loadModel`, `generate`,
+`cancel`, `eject` cross JNI (§7).
+
+---
+
+## 2. Test device baseline (recorded from the device, not from marketing copy)
+
+Per §5 rule 10 and §11 step 1.
+
+| Field | Value | How obtained |
+|---|---|---|
+| Model | realme 14 Pro Lite 5G (`RMX3990`, build `RMX3990IN`) | `getprop ro.product.model` |
+| Android | **16** (`ro.build.version.sdk = 36`) | `getprop` |
+| ABI | `arm64-v8a` | `getprop ro.product.cpu.abi` |
+| SoC | Qualcomm **SM7435** → Snapdragon 7s Gen 2, platform `parrot` | `ro.soc.model`, `ro.board.platform` |
+| Cores | 8 online (`0-7`), 2 cpufreq policies: `policy0` = cpu0-3, `policy4` = cpu4-7 | `/sys/devices/system/cpu` |
+| Max freq | policy0 **1,958,400 kHz**, policy4 **2,400,000 kHz**; min 691,200 kHz; governor `walt` | `scaling_max_freq` / `scaling_min_freq` |
+| CPU ISA | `fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp` | `/proc/cpuinfo` |
+| **SIMD verdict** | **NEON + DotProd (`asimddp`) + fp16 (`fphp`/`asimdhp`). No i8mm, no bf16, no SME.** Backend is NEON/dotprod/fp16, exactly as §4 assumes. | |
+| **MemTotal** | **7,591,252 kB = 7.24 GiB** → the **8 GB** variant, confirmed | `/proc/meminfo` |
+| MemAvailable (idle-ish, realme UI with apps open) | **2.67–2.97 GB** | `/proc/meminfo` |
+| SwapTotal | **5,767,164 kB (5.5 GiB)**, ZRAM in use (757 MB physical for 2.28 GB swapped) | `/proc/meminfo`, `dumpsys meminfo` |
+| Storage | `/data` 102 GB total, **21 GB free** (80 % used) | `df -h` |
+| Page size | **4096 (4 KB)**, kernel `5.10.246-android12-9` | `getconf PAGE_SIZE`, `uname -a` |
+
+### Device facts that change the spec's assumptions
+
+1. **Test phone is not the Samsung Galaxy M35 5G** named in §4/§11. This realme 14 Pro Lite
+   (8 GB) is the device. Recorded as a deliberate deviation; all §6.4 reference-table numbers
+   shift to the "8 GB phone" column, and MemAvailable here (2.7–3.0 GB) is at the *low* end of
+   that column because realme UI keeps more resident.
+2. **The §4 "Exynos 1380 / Cortex-A78-A55" CPU note is device-specific and is superseded.** The
+   *conclusion* still holds here: no i8mm/SME, DotProd fallback, NEON+fp16 backend.
+3. **`cpuinfo_max_freq` does not exist on this device** (only `scaling_max_freq`). §6.3's
+   "read `cpuinfo_max_freq`" must therefore have a fallback; without it the perf-core detector
+   silently returns zero cores. This is the spec's own warning made concrete.
+4. **`nproc` (shell) = 6 while sysfs shows 8 online cores** → the shell runs under a restricted
+   cpuset/affinity mask. Thread derivation must use `sched_getaffinity` for the *app* process,
+   not `nproc` of a shell, and must re-derive if it changes.
+5. **5.5 GB of ZRAM/swap is present.** This does not change mmap page-cache behaviour, but it
+   *does* weaken the `--no-mmap` negative control: anon allocation may be compressed instead of
+   OOM-killed. Interpret that control accordingly (recorded in HANDOFF.md).
+
+---
+
+## 3. Toolchain pins
+
+| Component | Pin | Status |
+|---|---|---|
+| JDK | **17** (Temurin) — Gradle/AGP run on it; system also has JDK 21 for other work | to install |
+| Android SDK platform | `platforms;android-36` (compileSdk 36) | **installed** (`D:\Android\sdk`) |
+| Build tools | `build-tools;36.0.0` | **installed** |
+| **NDK** | **29.0.14206865** (§4 allows 27.2.12479018 or 29.0.14206865; 29 chosen because it aligns 16 KB LOAD segments by default) | **installed** |
+| CMake (SDK) | `cmake;3.22.1` | **installed** |
+| Ninja | bundled with the SDK CMake package | **installed** |
+| platform-tools | 37.0.3 | **installed** |
+| AGP / Gradle / Kotlin | to be pinned in M1 after resolving versions against compileSdk 36 | pending |
+| **llama.cpp commit** | to be pinned as a submodule in M1 | pending |
+| `abiFilters` | `arm64-v8a` only | M1 |
+| min/target SDK | `minSdk 28`, `targetSdk 36` | M1 |
+| C++ runtime | `c++_static` (§4) | M1 |
+| Native release flags | `-O3` even in debug Gradle builds, `+fp16` enabled (§4) | M1 |
+
+---
+
+## 4. S0 spike environment (throwaway, not the app)
+
+| Component | Version | Notes |
+|---|---|---|
+| Termux | 0.118.3 (F-Droid, versionCode 1002) | installed via `adb install`; Play Store build not used |
+| `llama-cpp` package | **1.1.1-2** (aarch64, Termux repo) | `pkg upgrade` was required first: the bootstrap's libc++ was too old and `llama-cli` failed with `cannot locate symbol _ZNSt6__ndk113__hash_memoryEPKvm` |
+| Control model | Qwen2.5-0.5B-Instruct Q4_K_M, 491,400,032 B | sha256 `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db` |
+| Large model | Qwen2.5-7B-Instruct Q4_K_M, 2 shards, 4,683,073,632 B total | sha256 shard1 `dfce12e3862a5283ccfb88221b48480e58745165de856439950d0f22590580db`, shard2 `539cf93f78e887edea1c04e2d7d8cdaca9d01dae9c9025bcb8accbe29df3d72a` |
+
+HF `lfs.oid` from the tree API matches those sha256 values; the HTTP `ETag` header does **not**
+(e.g. shard 1 ETag `3f05ffd1…`). See HANDOFF §1.8 — the download verifier must use `lfs.oid`.
+
+> The Termux `llama-cpp` build is **not** the pinned upstream commit that M1 will use. S0 only
+> needs a working llama.cpp on the phone; the M1 pin is recorded separately in §3.
+
+**Known quirk:** in this Termux package, `llama-cli` produces **no stdout/stderr output** when
+run non-interactively (with or without `stdbuf`), although `--version`/`-h` and `llama-bench`
+and `llama-server` all print normally. S0 therefore measures generation through `llama-server`
++ `POST /completion`, which also gives a stable PID for RSS/fault sampling.

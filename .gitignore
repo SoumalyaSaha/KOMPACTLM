@@ -1,0 +1,30 @@
+# Build outputs
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/app/.cxx/
+.core-native/build/
+core-native/build/
+**/externalNativeBuild/
+**/.cxx/
+*.o
+*.a
+*.so
+
+# Local / machine-specific
+local.properties
+android-app/local.properties
+.idea/
+*.iml
+captures/
+.DS_Store
+Thumbs.db
+
+# Secrets
+*.jks
+*.keystore
+keystore.properties
+
+# Models and large artifacts
+*.gguf
+*.gguf.part
