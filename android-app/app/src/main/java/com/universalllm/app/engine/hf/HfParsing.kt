@@ -207,10 +207,21 @@ object HfParsing {
         return out.toList()
     }
 
+    /** Prism ML / organization avatar from a Hugging Face org page; `cdn-avatars`, not model `og:image`. */
+    fun companyImageUrl(html: String): String? {
+        val avatar = Regex(
+            """(?is)<img\b[^>]*\bsrc="(https://cdn-avatars\.huggingface\.co/[^"]+)"[^>]*>""",
+        ).find(html)?.groupValues?.get(1)
+        if (avatar != null) return avatar
+        return Regex(
+            """(?is)<img\b[^>]*\bsrc="(https://cdn-thumbnails\.huggingface\.co/[^"]+)"[^>]*>""",
+        ).find(html)?.groupValues?.get(1)
+    }
+
     /**
      * The recommended option: the first available quant in preference order.
      *
-     * Device-independent on purpose — the *fit* badge is the device-specific signal, while the
+     * Device-independent on purpose - the *fit* badge is the device-specific signal, while the
      * recommendation is the standard quality/size trade-off users expect.
      */
     fun recommendedQuant(quants: List<String>): String? =

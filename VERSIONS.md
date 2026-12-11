@@ -417,7 +417,7 @@ debug-only.
 **Tests + builds (real repo + clean scratch):**
 
 ```text
-testDebugUnitTest    178/178   (170 + FriendUiContractTest 8; TaskManager + Context checks in HANDOFF)
+testDebugUnitTest    179/179   (original 170 + FriendUiContractTest 8 + companyImageUrl test 1; HANDOFF)
 assembleDebug        PASS
 assembleRelease      PASS   (signed in verified local keystore setup)
 zipalign -c -P 16 4 PASS

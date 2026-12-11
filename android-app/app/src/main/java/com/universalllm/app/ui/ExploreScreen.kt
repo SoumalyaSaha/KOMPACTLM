@@ -141,6 +141,8 @@ fun ModelSummaryRow(model: ModelSummary, onClick: () -> Unit) {
   Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
     Column(Modifier.fillMaxWidth().padding(12.dp)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
+        CompanyLogo(repoId = model.repoId, name = model.name)
+        Spacer(Modifier.width(10.dp))
         Text(
           model.name,
           style = MaterialTheme.typography.titleSmall,

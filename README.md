@@ -26,7 +26,7 @@ guardrail, calibration buttons, staff picks, rotation/device verification.
 | M5 public `Engine`, `RealEngine`, `InferenceService`, hardening, signed release | **DONE** — 30-min soak, airplane mode, notification EJECT, telemetry 500 ms, defaults persistence + sanitization, process-death safe, signed `app-release.apk`, `zipalign -c -P 16`, clean install |
 | Friend Compose UI merged + RealEngine | **DONE** — Chat, Explore, Library, Loaded, Task Manager, Local Model Defaults; 8 UI contract tests; merged scratch + real app + release checks passed; `POST_NOTIFICATIONS` requested at appropriate time; on-device launch + rendered-tab check passed |
 
-**178/178** host tests. Full evidence: [HANDOFF.md](HANDOFF.md); pins:
+**179/179** host tests. Full evidence: [HANDOFF.md](HANDOFF.md); pins:
 [VERSIONS.md](VERSIONS.md); shapes: `core-native/SCHEMAS.md`. Committed `M1`…`M5`
 commits pushed to `origin/main`. Known limits are listed honestly in HANDOFF §9/§10
 and VERSIONS §9; `BUILD_SPEC.md` remains authoritative; `AGENT_SPEC.md`,
@@ -91,7 +91,7 @@ android-app/
     AppSession.kt     UI-only session; loaded model + last request
     AppViewModelFactory.kt
     UiContractMapping.kt  Sampler / LoadConfig / system-prompt mapping
-    ui/               Chat, Explore, Library, Loaded, Defaults, Task Manager
+    ui/               Chat, Explore, Library, Loaded, Defaults, Task Manager + CompanyLogo
     viewmodel/        six ViewModels
     theme/            UniversalLlmTheme
     engine/

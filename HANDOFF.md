@@ -981,7 +981,9 @@ intent, FGS + permissions + keystore + native build preserved.
 
 **Screens:** Chat, Explore, Library, Loaded Instances, Local Model Defaults, Task Manager;
 shared components + `UniversalLlmTheme`; responsive bottom nav / NavigationRail. No mock
-rows/messages/telemetry in production. Original `Engine`, `FakeEngine`, standalone
+rows/messages/telemetry in production. **CompanyLogo** renders per-organization Hugging Face
+avatar beside Explore model name, cached in memory; falls back to initials offline / when no
+image exists; no `Engine` contract change. Original `Engine`, `FakeEngine`, standalone
 `MainActivity`, original `AppSession`, `AppViewModelFactory`, viewmodels are **not** copied
 over my app; returned overlay replaces only contract-ready viewmodels + screens.
 
@@ -1017,7 +1019,7 @@ not required for chat. FGS `specialUse`, `FOREGROUND_SERVICE`,
    `zipalign -c -P 16 4`, `apksigner verify`, **release `SMOKE_*` = 0**, no `FakeEngine`
    release match. Signed output tested.
 2. **Real merged repo checks:** `testDebugUnitTest` + `assembleDebug` + `assembleRelease`
-   **PASS 178/178**; `zipalign` + `apksigner` **PASS**; release `SMOKE_*` = 0;
+   **PASS 179/179**; `zipalign` + `apksigner` **PASS**; release `SMOKE_*` = 0;
    `InferenceService`, `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE_SPECIAL_USE`, KOMPACTLM,
    FGS retained. Release was rebuilt after UI title change.
 3. **On-device:** existing debug app `adb install -r`, no `FATAL EXCEPTION`; rendered
@@ -1068,3 +1070,165 @@ not required for chat. FGS `specialUse`, `FOREGROUND_SERVICE`,
   subsequent loads reuse it (7-day flash/RAM bandwidth cache; rest refreshed per call).
 * `minflt`/RSS `hwm` in soak numbers are process-lifetime, not per-run; `majflt` totals are
   process-lifetime; `memUsedByOsMb` is derived arithmetic, not a kernel measurement.
+
+---
+
+## 12. Scope check (Dec 12, 2026): Vulkan? prefill speed? image generation? Ternary Bonsai?
+
+### 12.1 Vulkan is **not** enabled; it would not speed up current inference
+
+**Verified current build configuration, not inferred:**
+
+```text
+CMakeCache GGML_VULKAN=OFF
+CMakeCache GGML_CUDA=OFF
+CMakeCache GGML_METAL=OFF
+CMakeCache GGML_OPENCL=OFF
+CMakeCache GGML_NATIVE=OFF
+CMakeLists GGML_NATIVE OFF FORCE
+JNI modelParams.n_gpu_layers = 0
+APK native: libuniversal_llm.so (+ AndroidX); no libggml-vulkan.so
+runtime `llama_print_system_info`: CPU only; NEON=1 ARM_FMA=1 FP16_VA=1 DOTPROD=1
+                                  LLAMAFILE=1 REPACK=1; no Vulkan; no i8mm/SVE
+backend: llama.cpp v1.1.1 CPU; no GPU; no Vulkan; no CUDA; no Metal; no OpenCL
+```
+
+CMake pins in my `core-native/CMakeLists.txt` force `GGML_NATIVE=OFF`; Android NDK builds use
+portable arm64; **hardware acceleration is not enabled.**
+
+**What Vulkan could buy if properly added:** llama.cpp's Vulkan backend can offload supported
+tensor operations to a phone's Adreno GPU. It can reduce **prompt-processing / prefill** time
+(PP / `prefillMs`) and often **token-generation / decode** time (TG / `decodeMs`), reducing
+wall time; **`tokPerSec` in my contract measures generated-token decode rate**, not prefill +
+decode + tokenization + UI. My `GenerationStats` separately exposes `prefillMs`, `decodeMs`,
+`promptTokens`, `generatedTokens`, `tokPerSec`; **prefill tok/s** would be
+`promptTokens / prefillMs * 1000`, **decode tok/s** `generatedTokens / decodeMs * 1000`,
+**total answer time** `prefillMs + decodeMs` (+ rendering + overhead); `Done.tokPerSec`
+remains `generatedTokens / decodeMs * 1000`. Faster prefill helps **TTFT** + long prompts; it
+does not change token count, output wording, EOS, context size, model quality, or inference
+infrastructure. CPU-only small models may not speed up; **Vulkan can regress** due GPU
+upload/download, driver quirks, quantization support, memory pressure or thermal limits. 
+
+**Enabling is engineering work, not a toggle in UI.** Requirements include Android `libvulkan`
++ supported driver, arm64 Vulkan headers + `glslc` shader compiler / SPIR-V build tools,
+llama.cpp `GGML_VULKAN=ON`, package backend, rebuild `.so`, verify backend registration. Then
+**`n_gpu_layers` must be >0** (currently hardcoded `0`); choose how many layers/offload tensors
+GPU keeps (all vs partial), fit GPU + RAM + KV, tune `n_batch`, `n_ubatch`, `n_ctx`, threads,
+quantization, `kvType`, KV placement. **Only pinned CPU `GGML_NATIVE=OFF` does nothing for
+Vulkan; merely writing Rust doesn't either.** 
+
+### 12.2 No Rust part in this app; Rust wouldn't itself make tokens faster
+
+Route **B** was chosen: **Kotlin + JNI + llama.cpp C++**. `MainActivity` → `RealEngine`
+Kotlin → JNI `universal_llm.cpp` → llama.cpp. No Rust in `android-app`, `core-native`, or
+JNI; **Route A (Rust `llama-cpp-2`) is deferred**, not used. No Rust rendering rewrite.
+
+Tokenization, sampling, prompt prefill, transformer compute, KV cache, generated-token decode
+are in **llama.cpp**. Kotlin/JNI token transport streams token **bytes**; `Utf8Accumulator`
+repairs UTF-8 chunks; Compose renders text. Rewriting Kotlin/JNI/Compose in Rust wouldn't
+accelerate llama.cpp. A Rust `llama-cpp-2` wrapper could call llama.cpp, but **speed only
+changes if Vulkan (or another backend) is enabled + offloading + supported + faster on your
+phone**, or if profiling finds a real bottleneck elsewhere. 
+
+Correct speed test: **same model quant + prompt + `nCtx` + maxTokens + threads + phone +
+warm/cold cache + same conditions**, A/B `GGML_VULKAN=OFF/ON`, report `prefillMs`, `decodeMs`,
+`promptTokens`, `generatedTokens`, `tokPerSec`, total wall, TTFT, output equality, memory,
+thermal. **No speedup is promised.** 
+
+### 12.3 Image generation is **not supported**. SDXL / Stable Diffusion GGUF != LLM GGUF
+
+This app accepts `*.gguf`, but not every GGUF file is supported. **Inference is
+llama.cpp `generate` chat completion on language models whose `arch` + tensors + KV metadata
+are supported by my pinned llama.cpp build.** It has no **Stable Diffusion v1.5**, **SDXL**,
+**SDXL Lightning**, **Illustrious / WAI**, **Flux**, **Sana**, etc **image-diffusion pipeline**
+(no UNet, VAE, CLIP scheduler + runtime, image output, `mmproj` vision sidecar for this app,
+image display). 
+
+**Explore** filters HF GGUF repos and can *list* `sdxl`, `sdxl_lightning`, `stable-diffusion`,
+etc if HF has GGUF; **`GgufInspector` can read a generic GGUF container; that doesn't mean
+llama.cpp can infer LLM KV or run image diffusion.** Downloads can place non-LLM GGUF in
+Library; `loadModel` then refuses it. **KV cost unknown + Likely too large** on image files
+is correct refusal, not merely "not enough RAM".
+
+**Actual files checked on his phone** (debug `SMOKE_INSPECT`, since reverted; no loading):
+
+| File | Size | Finding |
+|---|---:|---|
+| `stable-diffusion-v1-5-pruned-emaonly-Q8_0.gguf` | 1,763,578,176 B | `arch=null`; `kvCount=0`; no `blockCount`, key length, `head_count_kv`, KV; not LLM; `TooLarge`, `canLoad=false`; explanation **KV cost unknown** + **no architecture** |
+| `sdxl_lightning_4step.q4_0.gguf` | 2,584,858,432 B | `arch=sdxl`; KV fields absent; **SDXL image-gen**; `TooLarge`, `canLoad=false`; **KV unknown**; not supported LLM |
+| `WAI-NSFW-illustrious-SDXL-v110-Q4_K_S.gguf` | 1,491,773,408 B | SDXL image-gen family; KV fields absent; `TooLarge`, `canLoad=false`; **KV unknown**; not supported LLM |
+| `Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf` | 629,246,976 B | `arch=clip`; **mmproj vision projection sidecar**, not base LLM; KV unknown; `TooLarge`, `canLoad=false` |
+
+**Wording.** The actual user-facing **`TooLarge` label** in my app is `"Likely too large for
+this phone"`. But `kvPerToken==null` returns `FitBadge.TooLarge`, `canLoad=false`,
+explanation `"KV cost is unknown for this file, so it cannot be planned safely."`; warnings
+add `"GGUF omits head_count_kv or the key length..."`, plus `"GGUF does not declare an
+architecture"` when `arch` absent. **In short: `Likely too large` does not always mean RAM
+too small; unknown KV + unsupported architecture + disk + speed + min-working + other
+`tooLargeReason`s all map to `TooLarge`.** 
+
+**Why SDXL in recommendation doesn't rescue it.** Explore `recommended` means **best
+recommended quantization for an inspectable supported LLM GGUF**, not image-gen suitability.
+`HfParsing.recommendedQuant` preference order is `Q4_K_M, IQ4_XS, Q4_K_S, Q5_K_M, Q3_K_M,
+Q8_0, Q6_K, F16`; it returns a recommended group only when one exists. Unrecommended files
+can still appear, sorted smallest-first for peeking; **`badge==null` means not inspected,
+not recommended / not too large.** If no `recommended` quant exists, nothing is misleadingly
+marked recommended. Image-gen GGUF won't become loadable because it's called `recommended`. 
+
+**Which small model to check instead.** `SmolLM2-135M-Instruct-Q2_K.gguf`, **88,202,080 B**
+(~84 MiB), `arch=llama`, `blockCount=30`, `keyLength=64`, `valueLength=64`, `headCount=9`,
+`headCountKv=3`, `ctxTrain=8192`, `kvPerTokenBytes=12240`, `kvType=q8_0`, `modelClass=Dense`;
+at AutoFit my planner returned `autoFitCtx=8192`, `kvBytes=100,270,080`,
+`FitBadge.FullRamFit`, `canLoad=true`. **88 MB was downloaded + SHA-256 verified + loaded +
+chatted in my app.** His phone also has `SmolLM2-135M-Instruct-Q2_K.gguf`. 
+
+### 12.4 Ternary Bonsai check
+
+**Correct repo/file names.** `prism-ml/Ternary-Bonsai-2-27B-gguf`, **Prism ML**, Apache-2.0;
+repo has **model `assets/bonsai-logo.svg`** + **company logo `cdn-avatars...mEaEo0tgAYZn-NB6S-nuP.png`**;
+mmproj `Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf`; base GGUFs `Q2_0`, `PQ2_0`, `PTQ1_0`,
+plus `Q2_0` stock-compatible option in upstream README; **not `Q4_K_M`, `Q8_0`, `F16`.** 
+
+**What I verified:** only **mmproj** currently on his phone; no base GGUF. Mmproj can't run
+standalone; nothing downloaded because phone has insufficient free space. I read upstream
+README. Facts (upstream, not tested in my app): ~27.36B total / 24.35B language + 2.54B
+embedding/LM head + 0.46B vision; `arch=qwen35`; hybrid attention ~75% linear / ~25% full;
+64 blocks + optional 27-block vision; **Q2_0** ~7.63 GB + says stock llama.cpp **b11556+**
+with Hadamard activation runtime + apps must not be old builds that silently emit garbage;
+**PQ2_0** ~7.21 GB + **PTQ1_0** ~5.95 GB + custom ternary hybrid-attention kernels in
+**PrismML-Eng/llama.cpp fork**, rejected by stock. **My app pins stock `ggml-org/llama.cpp`
+`v1.1.1`, commit `1579b02545274244eb159d204218d8dfab37baf0`, not PrismML-Eng fork; no
+PQ2_0/PTQ1_0 support claimed; Q2_0 not tested + compatibility with my pinned version not
+proven.** Even `Q2_0` requires enough phone storage + ~8GB-class RAM/planner AutoFit; my
+planner would need to see KV + full tensor metadata + verify `arch`, and **TooLarge** can
+still refuse. 262K training context doesn't mean it fits; my app caps AutoFit + uses planner
+memory guardrails. No image/mmproj vision tower in my app. 
+
+### 12.5 Company images in Explore (added + verified)
+
+**`CompanyLogo`** in `android-app/.../ui/CompanyLogo.kt`, rendered in `ModelSummaryRow`
+beside `model.name`. No contract change; no new Gradle pin; reuses existing OkHttp. 
+
+* Find organization `org = repoId.substringBefore('/')`.
+* Fetch public `https://huggingface.co/$org` HTML; extract organization image `<img src>`
+  matching `cdn-avatars.huggingface.co`; fallback `cdn-thumbnails.huggingface.co`.
+* Download + `BitmapFactory` PNG; `Image(contentScale=Crop)`. **Not HF token**; public image
+  only. **Model repo `assets/bonsai-logo.svg` not used because SVG renderer not added.**
+* **Cache** `imageUrls`, decoded `Bitmap`, `misses` per lowercase org in process; failed /
+  offline / no image / malformed data / `OutOfMemoryError` -> initials; no crash. No disk
+  cache; rotation reuses process cache; process death re-fetches; airplane mode shows cached
+  image if present else initials. 
+* No `ModelSummary` shape change; Friend contract intact. No image-gen feature accidentally
+  added. 
+
+**On device:** restored internet; installed latest debug; Explore searched `Ternary-Bonsai-
+2-27B`; row `Ternary-Bonsai-2-27B-gguf`; **rendered Android `Image` with `content-description`
+`Ternary-Bonsai-2-27B-gguf company logo`, not fallback letter**. Pure parser test verifies
+Prism ML `cdn-avatars` `src`, `cdn-thumbnails` fallback + no-image `null`. 
+*(Image pixels can't be inspected by this model; rendered image node + URL + decode path
+verified.)*
+
+**Source verification note:** earlier mistaken check inspected original `ui-project.zip`, not
+returned `universal-llm-ui-engine-handoff.zip`; corrected. Earlier claimed KV mismatch was
+corrected after reading returned `DefaultsScreen`, which uses `q8_0/q4_0/f16`. No accidental
+placeholders. Temporary `SMOKE_INSPECT` was reverted. 

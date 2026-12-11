@@ -218,4 +218,24 @@ class HfParsingTest {
             "Safetensors" in HfParsing.formats(listOf(HfTreeFile("a.safetensors", 1, null))),
         )
     }
+
+    @Test
+    fun `company image prefers organization avatar and falls back safely`() {
+        val html = """
+            <meta property="og:image" content="https://cdn-thumbnails.huggingface.co/social-thumbnails/prism-ml.png">
+            <img alt="Hugging Face's logo" class="w-7" src="/front/assets/huggingface_logo-noborder.svg"/>
+            <img alt="" class="h-full w-full rounded-lg object-cover" src="https://cdn-avatars.huggingface.co/v1/production/uploads/6920b71747acb07530915d41/mEaEo0tgAYZn-NB6S-nuP.png"/>
+        """.trimIndent()
+        assertEquals(
+            "https://cdn-avatars.huggingface.co/v1/production/uploads/6920b71747acb07530915d41/mEaEo0tgAYZn-NB6S-nuP.png",
+            HfParsing.companyImageUrl(html),
+        )
+        assertEquals(
+            "https://cdn-thumbnails.huggingface.co/social-thumbnails/prism-ml.png",
+            HfParsing.companyImageUrl(
+                """<meta property="og:image" content="x"><img src="https://cdn-thumbnails.huggingface.co/social-thumbnails/prism-ml.png">""",
+            ),
+        )
+        assertEquals(null, HfParsing.companyImageUrl("<html>no image</html>"))
+    }
 }
