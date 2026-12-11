@@ -956,20 +956,95 @@ native build uses `RelWithDebInfo` + `-O3` override per §4; 16 KB segment align
 
 * Staff-pick list pending `UI_BRIEF.md`; real 7B streaming telemetry (no 7B-class model fits
   current free space; planner blocks at ~2.4 GB available; 4.68 GB shards verified removed);
-  `.so` repack A/B (`-nr`); multi-shard *remote* on phone; UI `FakeEngine`→`RealEngine`
-  swap + wiring `POST_NOTIFICATIONS` + `RealEngine` construction in the app DI (Track U);
-  repo `VERSIONS.md` pins unchanged; CRLF warnings harmless; `REPORT.md`/`UI_BRIEF.md`
-  still absent; `AGENT_SPEC.md` absent; `BUILD_SPEC.md` still authoritative.
+  `.so` repack A/B (`-nr`); multi-shard *remote* on phone. `UI_BRIEF.md` is external at
+  `D:\UI_BRIEF.md`, not in repo; `REPORT.md` / `AGENT_SPEC.md` absent.
+  `BUILD_SPEC.md` remains authoritative; repo `VERSIONS.md` pins updated additively;
+  CRLF warnings harmless.
 
 ---
 
-## 10. What is *not* covered (honest limits)
+## 10. Friend Compose UI merged + `RealEngine`
 
-* No UI screens (engine track); no `FakeEngine` in this module; `MainActivity` is a stub.
+**Source.** Friend's `D:\universal-llm-ui-engine-handoff.zip`, a **source overlay**
+checked against my `Engine.kt` + `Models.kt`, not a replacement app. Friend's original
+`D:\...ui-project.zip` supplied screens + `FakeEngine`, which remains test/mock only and is
+**not packaged in production**. His `app-debug.apk` was not installed over my app.
+
+### 10.1 Production changes
+
+**New `com.universalllm.app`:** `FriendUi.kt` (`FriendUiOwner`, `FriendUi`, six-tab shell),
+`AppSession`, `AppViewModelFactory`, `UiContractMapping`. `FriendUiOwner` constructs no
+engine itself; `MainActivity` supplies `RealEngine(applicationContext)`. `close()` on
+permanent `ViewModel` disposal; not eject. App title **KOMPACTLM**; app ID, label, native
+`MainActivity` initialization, `getExternalFilesDir("models")`, `Native.version()`, launch
+intent, FGS + permissions + keystore + native build preserved.
+
+**Screens:** Chat, Explore, Library, Loaded Instances, Local Model Defaults, Task Manager;
+shared components + `UniversalLlmTheme`; responsive bottom nav / NavigationRail. No mock
+rows/messages/telemetry in production. Original `Engine`, `FakeEngine`, standalone
+`MainActivity`, original `AppSession`, `AppViewModelFactory`, viewmodels are **not** copied
+over my app; returned overlay replaces only contract-ready viewmodels + screens.
+
+**ViewModels:** `ChatViewModel`, `ExploreViewModel`, `LibraryViewModel`, `LoadedViewModel`,
+`DefaultsViewModel`, `TaskManagerViewModel`. Key mappings: `Token.text`, `Done.stats`,
+`cancelled`, `systemPrompt`, persisted `temperature/topP/topK/maxTokens`, `nCtx=null`
+AutoFit, `nThreads=null`, `guardrail`, `kvType` `q8_0/q4_0/f16`, `minAutoFitCtx`, `hfToken`,
+`prefetch`. `LoadState.Loading/Failed`, `LoadState.Loaded` actual fields, `EjectResult`,
+`GgufFile.badge=null` "Not checked", `DownloadState`, derived percent/verified. `stop()`
+keeps collecting `Done.cancelled`.
+
+**Gradle.** Kotlin Compose plugin **2.2.20**; `compose=true`; `android.useAndroidX=true`.
+Verified with my pins (AGP **8.13.2**, Gradle **8.14.3**, Kotlin **2.2.20**, JDK 17,
+compileSdk **36**, minSdk **28**, targetSdk **36**, arm64-v8a, NDK **29.0.14206865**):
+Compose BOM **2025.10.00**, Material3, material icons extended, Activity Compose **1.10.1**,
+Lifecycle ViewModel + Runtime Compose **2.9.0**. **Not** Friend standalone AGP 9.5.2 /
+Gradle 9.6 / Kotlin 2.2.10 / compileSdk 37. 
+
+**Permissions.** `POST_NOTIFICATIONS` runtime request on API 33+ at appropriate app time;
+not required for chat. FGS `specialUse`, `FOREGROUND_SERVICE`,
+`FOREGROUND_SERVICE_SPECIAL_USE`, `InferenceService`, EJECT, watchdog retained. 
+
+### 10.2 Verification
+
+1. **Clean scratch merge + full checks:** original UI + returned overlay + my repo;
+   **177/177 tests** (170 + Friend's 7), `assembleDebug`, `assembleRelease`,
+   `zipalign -c -P 16 4`, `apksigner verify`, **release `SMOKE_*` = 0**, no `FakeEngine`
+   release match. Signed output tested.
+2. **Real merged repo checks:** `testDebugUnitTest` + `assembleDebug` + `assembleRelease`
+   **PASS 177/177**; `zipalign` + `apksigner` **PASS**; release `SMOKE_*` = 0;
+   `InferenceService`, `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE_SPECIAL_USE`, KOMPACTLM,
+   FGS retained. Release was rebuilt after UI title change.
+3. **On-device:** existing debug app `adb install -r`, no `FATAL EXCEPTION`; rendered
+   `uiautomator` check finds **Chat / Explore / Library / Loaded / Task Mgr**, **KOMPACTLM**;
+   all six screen names + shell present. Screenshot captured; image input unavailable to
+   this model, so no claim of visual inspection. (Full engine offline + soak already passed
+   at M5.) 
+
+### 10.3 Remaining limits
+
+- No public `Engine` loaded-state query; `FriendUiOwner` accepts optional `loadedPath`.
+  Pass host-owned `Flow<String?>` (initial value + every change + `null`, especially
+  notification / watchdog eject) if out-of-band eject must update immediately. Without it,
+  own-action tracking + conservative recovery only. Don't read my `LoadedModel` internal
+  from UI. 
+- Failed `LoadState` doesn't say whether previous model survived; `markUnknown` is
+  conservative. Friend checks `"No model is loaded"`; my actual in-flight native error can
+  be `"generate failed: no model loaded"`. Canonicalize in `RealEngine` or match both. 
+- `CUSTOM` guardrail + `customMaxModelGb` removed from UI; not in my contract. `prefetch`
+  persisted + sanitized but not acted on. `minP`, `repeatPenalty`, `seed` use my defaults;
+  `maxTokens` uses persisted `ModelDefaults`; additive contract extensions require agreement. 
+- No folder picker; no model prefetch; no conversation checkpointing; no real-device check
+  of notification + watchdog with *this* merged UI, though engine-level notification eject
+  was verified. No visual screenshot inspection. 
+
+---
+
+## 11. What is *not* covered (honest limits)
+
 * No JNI `mlock`, no hard wake-lock, no `mmap=false`; no multi-context; no LoRA; no
   quantization; no streaming token budget; no session persistence across process death; no
   network beyond HF + model download; no hardware acceleration; no GPU; no i8mm/SVE; no
-  non-arm64 ABI.
+  non-arm64 ABI. *(UI is covered above; no other UI screens are implied.)*
 * OEM quirks on the realme (implicit broadcasts to a *non-foreground* app can be dropped by
   Android freezing; explicit component + `am start` needed for shell tests; shell cannot
   trigger a non-exported FGS action; `run-as` works only on debug builds).

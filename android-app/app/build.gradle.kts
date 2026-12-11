@@ -3,6 +3,7 @@ import java.util.Properties
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 // Release signing (§13). The keystore and its passwords are machine-local and gitignored;
@@ -76,6 +77,7 @@ android {
 
     buildFeatures {
         buildConfig = true
+        compose = true
     }
 
     packaging {
@@ -92,7 +94,17 @@ kotlin {
 }
 
 dependencies {
-    // No AndroidX, no Compose in the engine module. The UI track owns those.
+    // Friend's six Compose screens; engine remains the only loaded-model source of truth.
+    val composeBom = platform("androidx.compose:compose-bom:2025.10.00")
+    implementation(composeBom)
+    androidTestImplementation(composeBom)
+    implementation("androidx.activity:activity-compose:1.10.1")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.compose.runtime:runtime")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.0")
+
     // OkHttp is the spec's net layer (§8); coroutines are needed because the §7 contract
     // returns Flow, and to keep network/IO off the caller's thread.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

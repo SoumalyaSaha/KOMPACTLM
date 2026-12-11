@@ -6,11 +6,13 @@ RAM still load — they just stream from flash and run slowly. Models that don't
 fit at all are refused **before** loading, with a planner explanation, rather
 than crashing.
 
-This repository is the **engine track** (BUILD_SPEC §12B). No UI screens are
-built here. UI integration is one line: `FakeEngine` → `RealEngine`, against the
-`Engine` interface below. The UI track also owns rotation wiring, runtime
-permissions (incl. `POST_NOTIFICATIONS`), `prefetch`, calibration buttons and
-staff picks.
+This repository contains my **engine track** (BUILD_SPEC §12B) plus Friend's
+**six-screen Jetpack Compose UI**, merged against my actual `Engine` contract.
+The original `FakeEngine` is **not** packaged; `RealEngine` is connected in
+`MainActivity`. Construction is one `FriendUiOwner` + `FriendUi`, not a one-line
+constructor swap replacing the rest. Remaining optional work: loaded-state
+`Flow`, runtime permissions beyond `POST_NOTIFICATIONS`, `prefetch`, custom
+guardrail, calibration buttons, staff picks, rotation/device verification.
 
 ## Status
 
@@ -22,8 +24,9 @@ staff picks.
 | M3 planner + profiler + telemetry + smoke | **DONE** — Dense/SparseMoE/Lookup classifier, AutoFit, KV solver, badges, streaming detector; accuracy checks passed |
 | M4 HF Explore + resumable downloads + library + persistence | **DONE** — search, repo detail, pre-download fit badges, header peek cache, shard sets, `.part` resume, SHA-256 vs `lfs.oid`, split-aware store, `HfClient` + token, `SMOKE_HF`; multi-shard tests |
 | M5 public `Engine`, `RealEngine`, `InferenceService`, hardening, signed release | **DONE** — 30-min soak, airplane mode, notification EJECT, telemetry 500 ms, defaults persistence + sanitization, process-death safe, signed `app-release.apk`, `zipalign -c -P 16`, clean install |
+| Friend Compose UI merged + RealEngine | **DONE** — Chat, Explore, Library, Loaded, Task Manager, Local Model Defaults; 7 UI contract tests; merged scratch + real app + release checks passed; `POST_NOTIFICATIONS` requested at appropriate time; on-device launch + rendered-tab check passed |
 
-**170/170** host tests. Full evidence: [HANDOFF.md](HANDOFF.md); pins:
+**177/177** host tests. Full evidence: [HANDOFF.md](HANDOFF.md); pins:
 [VERSIONS.md](VERSIONS.md); shapes: `core-native/SCHEMAS.md`. Committed `M1`…`M5`
 commits pushed to `origin/main`. Known limits are listed honestly in HANDOFF §9/§10
 and VERSIONS §9; `BUILD_SPEC.md` remains authoritative; `AGENT_SPEC.md`,
@@ -84,6 +87,13 @@ core-native/            llama.cpp (pinned submodule v1.1.1) + thin JNI
   SCHEMAS.md            JSON payload contracts + §12B contract docs
 android-app/
   app/src/main/java/com/universalllm/app/
+    FriendUi.kt       FriendUiOwner + six-tab Compose shell + app top bar
+    AppSession.kt     UI-only session; loaded model + last request
+    AppViewModelFactory.kt
+    UiContractMapping.kt  Sampler / LoadConfig / system-prompt mapping
+    ui/               Chat, Explore, Library, Loaded, Defaults, Task Manager
+    viewmodel/        six ViewModels
+    theme/            UniversalLlmTheme
     engine/
       contract/         Engine + §12B shapes
       RealEngine.kt
@@ -101,7 +111,7 @@ android-app/
       util/             Text + DefaultsCodec
     service/            InferenceService
     MainActivity.kt
-  app/src/debug/        SmokeTestReceiver harness (debug-only)
+  app/src/debug/        SmokeTestReceiver harness (debug-only; not in release)
 docs/                   evidence (m5-soak-logcat.txt)
 ```
 

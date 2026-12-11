@@ -368,3 +368,70 @@ field.
 **Open (from HANDOFF §9.5).** UI integration; `POST_NOTIFICATIONS` request; calibration
 button (`Profiler.profile(force=true)`); `prefetch`; staff picks; real 7B; `.so` `-nr`
 repack; `FakeEngine` swap.
+---
+
+## 10. Friend Compose UI integration (source overlay + RealEngine)
+
+**No engine pin bumps.** Keep AGP **8.13.2**, Gradle **8.14.3**, Kotlin **2.2.20**, JDK
+**17**, compileSdk **36**, minSdk **28**, targetSdk **36**, arm64-v8a only, NDK
+**29.0.14206865**, CMake **3.22.1**, llama.cpp `1579b02545274244eb159d204218d8dfab37baf0`
+(v1.1.1). Existing OkHttp **4.12.0**, kotlinx-coroutines **1.10.2**, MockWebServer,
+coroutines-test **1.10.2**, MockWebServer **4.12.0**, JUnit **4.13.2**
+retained. Release signing config retained (`android-app/keystore.properties`, gitignored;
+no keys committed). 
+
+**Add UI pins (UI track; verified in real merged scratch + repo):**
+
+| Component | Pin |
+|---|---|
+| Kotlin Compose plugin | **2.2.20** (`org.jetbrains.kotlin.plugin.compose`, applies `ComposeCompiler`; no separate compose-compiler pin) |
+| Compose BOM | **2025.10.00** (`androidx.compose:compose-bom`, verified; Friend source check also used this) |
+| Material 3 | `androidx.compose.material3:material3`, BOM |
+| Material icons extended | `androidx.compose.material:material-icons-extended`, BOM |
+| Compose runtime | `androidx.compose.runtime:runtime`, BOM |
+| Compose UI | pulled transitively + BOM in Friend screens; verified |
+| Activity Compose | **1.10.1** |
+| Lifecycle ViewModel Compose | **2.9.0** |
+| Lifecycle Runtime Compose | **2.9.0** |
+| `android.useAndroidX` | `true` |
+| `buildFeatures.compose` | `true` |
+
+Friend standalone pins **not** copied: AGP **9.5.2**, Gradle **9.6.0**, Kotlin **2.2.10**,
+compileSdk **37**, Compose BOM **2026.12.00**, `targetSdk 36` remains my **36**; Friend
+`kotlinOptions` not copied; my Kotlin `compilerOptions` remains. 
+
+**Source.** `D:\universal-llm-ui-engine-handoff.zip`, verified source overlay against my
+`Engine` + `Models`. Original `D:\...ui-project.zip`. No UI-project `app-debug.apk`.
+**Merge.** Original six screens + Friend returned overlay into my `app/src/main` + `app/src/test`.
+Keep my MainActivity + app + manifest + resources + app ID + app name **KOMPACTLM**; don't
+copy Friend standalone `MainActivity`, root `Engine`, `FakeEngine`, app label, launcher,
+or generated Gradle. Friend test-only `FakeEngine`; production `FakeEngine` removed/not
+present. Release has no `FakeEngine`, no `SMOKE_*`, debug `SmokeTestReceiver` remains
+debug-only. 
+
+**Wiring.** `ComponentActivity`; `ViewModelProvider` + `viewModelFactory.initializer`;
+**one** `FriendUiOwner(RealEngine(applicationContext))`; `setContent { FriendUi(owner) }`.
+`FriendUiOwner` across rotation; not per recomposition. `RealEngine` not ejected on
+`FriendUiOwner.close`. `POST_NOTIFICATIONS` request API 33+; no other chat permission. 
+
+**Tests + builds (real repo + clean scratch):**
+
+```text
+testDebugUnitTest    177/177   (170 + FriendUiContractTest 7)
+assembleDebug        PASS
+assembleRelease      PASS   (signed in verified local keystore setup)
+zipalign -c -P 16 4 PASS
+apksigner verify     PASS
+release SMOKE_*      0
+app name             KOMPACTLM
+device               realme RMX3990 e3e8175b; debug install + launch; no FATAL
+rendered tabs        Chat / Explore / Library / Loaded / Task Mgr + KOMPACTLM
+```
+
+**Contract mapping retained:** `Token.text`; `Done.stats`; `cancelled`; `systemPrompt`
+prepended once; `temperature/topP/topK`; persisted `maxTokens`; `nCtx=null` AutoFit;
+`nThreads=null`; `guardrail`; `kvType=q8_0/q4_0/f16`; `LoadState.Failed(explanation)`;
+`GgufFile.badge=null`; `DownloadProgress` + `DownloadState`; `EjectResult.wasLoaded/ms`;
+`ModelDefaults`. **Not exposed / contract-extension candidates:** `CUSTOM` guardrail,
+`prefetch`, `minP`, `repeatPenalty`, `seed`, loaded-state `Flow`, canonical
+`no model loaded` alias. 

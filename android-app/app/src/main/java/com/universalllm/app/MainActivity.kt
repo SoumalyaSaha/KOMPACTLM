@@ -1,15 +1,28 @@
 package com.universalllm.app
 
-import android.app.Activity
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
-import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.universalllm.app.engine.RealEngine
 
 /**
- * M1 placeholder screen: proves the native library loads and answers a JNI call.
- * The real screens belong to the UI track (BUILD_SPEC §12B) — do not grow this.
+ * Compose host. The engine is constructed once per ViewModelStore, not per recomposition.
+ * KOMPACTLM app identity, native initialization, launch intent and permissions remain host-owned.
  */
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
+
+    private val requestNotifications = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* FGS works without notification visibility; inference does not depend on it. */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -20,17 +33,21 @@ class MainActivity : Activity() {
 
         val info = runCatching { Native.version() }
             .getOrElse { "JNI failure: ${it::class.java.simpleName}: ${it.message}" }
-
         Log.i(TAG, "engine version: $info")
 
-        setContentView(
-            TextView(this).apply {
-                text = info
-                textSize = 14f
-                setPadding(56, 120, 56, 56)
-                setTextIsSelectable(true)
-            }
-        )
+        enableEdgeToEdge()
+
+        val owner = ViewModelProvider(this, viewModelFactory {
+            initializer { FriendUiOwner(RealEngine(applicationContext)) }
+        })[FriendUiOwner::class.java]
+
+        setContent { FriendUi(owner) }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     private companion object {
