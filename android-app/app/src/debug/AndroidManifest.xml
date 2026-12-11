@@ -16,6 +16,9 @@
                 <action android:name="com.universalllm.app.SMOKE_PROFILE" />
                 <action android:name="com.universalllm.app.SMOKE_PLAN" />
                 <action android:name="com.universalllm.app.SMOKE_HF" />
+                <action android:name="com.universalllm.app.SMOKE_ENGINE" />
+                <action android:name="com.universalllm.app.SMOKE_EJECT" />
+                <action android:name="com.universalllm.app.SMOKE_TELEMETRY" />
             </intent-filter>
         </receiver>
     </application>

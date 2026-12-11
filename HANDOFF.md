@@ -775,8 +775,205 @@ eject: wasLoaded=true 23.4453 ms rss=196424 kB
 
 ---
 
-## 9. Next: M5 (public Engine, InferenceService, RealEngine)
+## 9. M5 (public Engine, InferenceService, RealEngine) - done
 
-M5 is the remaining engine-track integration: the `Engine` interface implementation, the
-foreground `InferenceService` (freezer-safe, no hard wake-lock), and `RealEngine` so the UI
-swap stays one line. M4's `EngineFacade` JSON entry points are the base to wrap.
+Contract: BUILD_SPEC §12B. Engine only; no UI screens. The one-line integration swap is
+`FakeEngine` → `RealEngine`. Everything below was verified on the realme RMX3990 debug and
+release builds, 2026-12-11; host suite is **170/170**.
+
+### 9.1 What was built
+
+| File | Role |
+|---|---|
+| `engine/contract/Engine.kt` | The §12B `Engine` interface (12 methods) + engine-defined types marked as such |
+| `engine/RealEngine.kt` | `RealEngine : Engine`. Coroutine-`Flow` facade over M1-M4; planner-gated `loadModel`, token streaming `generate`, `telemetry` (500 ms), defaults persistence, HF token plumbing, `Flow` error mapping |
+| `engine/LoadedModel.kt` | Process-wide loaded-state flag; `InferenceService` (notification / watchdog) can clear it |
+| `engine/util/DefaultsCodec.kt` | `SharedPreferences` (de)serialisation of `ModelDefaults`; clamps ranges, restores enums, discards corrupt payloads |
+| `service/InferenceService.kt` | `specialUse` `ForegroundService`; ongoing notification + **Eject** action + reopen intent; polled `getMemoryInfo()` watchdog; `onLowMemory` / `onTrimMemory(80)`; no wake-lock |
+| `SmokeTestReceiver` (debug) | `SMOKE_ENGINE`, `SMOKE_EJECT`, `SMOKE_TELEMETRY`; `SMOKE` harness set still intact |
+
+Manifest: `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS`;
+`InferenceService` `android:exported="false"`, `foregroundServiceType="specialUse"`, the
+required `PROPERTY_SPECIAL_USE_FGS_SUBTYPE`. Release merged manifest has **0** smoke actions;
+debug has 11. `EngineFacade` (M4 name) was renamed at M4 precisely to free `Engine` for §12B.
+
+### 9.2 `RealEngine` semantics
+
+* **Failure mapping.** Nothing throws at the UI. `loadModel` → `LoadState.Failed(error,
+  explanation?)`, `generate` → `TokenEvent.Error`, downloads → `DownloadProgress(Failed)`.
+  A `Flow` emits terminal states then completes; `cancelGeneration()` is safe when idle.
+* **Planner-gated load.** `GgufInspector` + shard discovery → `Profiler` → `Planner.plan`
+  (guardrail + KV + minCtx + ubatch=256 from `LoadConfig`; defaults from `ModelDefaults`;
+  kv `q8_0` with native fallback reported). `plan.canLoad == false` refuses; a requested
+  `nCtx > autoFitCtx` refuses with the planner's explanation instead of clamping up. `nCtx`
+  otherwise uses AutoFit; `nThreads` uses `ModelDefaults.threads`, then performance-core
+  count, clamped. `nBatch = 256`, matching planner `ubatch`. Models directory
+  `filesDir/models`. `LoadedModel`, `store.recordUse`, `InferenceService.start` on success;
+  `LoadedModel.clear()` *before* native load (native frees the previous engine first) and on
+  failure; `LoadedModel.bytes` for streaming heuristics. Only one model is loaded at a time.
+* **Generation.** `NativeEngine.generate`; role/content chat-template rendering in native;
+  `SamplerParams` clamped (temperature 0-2, topK 1-200, topP 0.01-1, minP 0-1,
+  repeatPenalty 0.5-2, maxTokens 1-32k); per-token streaming with `Utf8Accumulator`
+  correctness preserved; exactly one terminal `Done(GenerationStats)` or `Error`; token
+  accounting live + reconciled; no model → `Error("No model is loaded")`; empty / no-user
+  input rejected. `cancelled` is reported, not thrown. `cancelGeneration()` cancels the
+  native flag; the in-flight call returns `Done(cancelled=true)`. Nothing said about UI
+  rendering; no partial-word dropping.
+* **Telemetry.** `TelemetrySampler`, `delay(500 - spent)`; fields per §12B; `mem*` in MiB;
+  `modelResidentMb` = RssAnon; `modelMappedMb` = RssFile; `memUsedByModelMb` = RssAnon
+  when loaded; `memFreeMb` = MemAvailable; `memUsedByOsMb` = total - free - model
+  (floor 0); `flashReadMBps`, `majorFaultsPerSec`, `processCpuPct`, `majflt`, `modelFileBytes`
+  analogs internally; `cpuTempC` first readable CPU/SOC zone (0 when hidden); `thermalStatus`
+  from `PowerManager.getCurrentThermalStatus`; `batteryTempC` from `ACTION_BATTERY_CHANGED`;
+  `cpuName` `Build.SOC_MODEL`. `tokPerSec` = live decode rate (0 idle), not lifetime average.
+* **Service.** `onStartCommand` `ACTION_START` → `startForeground`. Special-use FGS keeps the
+  process out of Android 14+ cached-app freezing; **no wake-lock**. Watchdog every 2 s ejects
+  when `info.lowMemory || availMem < 320 MiB`, posts a "Model ejected" alert (the ongoing
+  notification is replaced because `stopSelf` removes it; `postAlert` needs POST_NOTIFICATIONS
+  at runtime from the UI). `ACTION_EJECT` ejects + clears + `stopSelf`, from
+  `ejectIntent(context)`. `eject()` / `InferenceService.stop` / auto-eject / notification all
+  clear `LoadedModel`. Android background-start restrictions on `InferenceService.start` are
+  caught; a loaded model works even when the service can't start. `POST_NOTIFICATIONS` must
+  be granted by the UI track for visible notifications; `specialUse` FGS itself does not need
+  it. `onTrimMemory` + `onLowMemory` are belt-and-braces because Android 14+ no longer
+  delivers `TRIM_MEMORY_RUNNING_*`.
+* **Defaults.** `SharedPreferences("ullm-engine")."defaults"`, JSON v1, sanitized on read and
+  write. Fields (§12B names kept): `minAutoFitCtx` (512-32768, default 2048), `guardrail`
+  (Off/Relaxed/Balanced/Strict, default Balanced), `kvType` (`q8_0`/`q4_0`/`f16`, `q8_0`),
+  `threads` (0-16, 0 = auto), `temperature` (0-2, 0.7), `topP` (0.01-1, 0.95), `topK`
+  (1-200, 40), `maxTokens` (1-32768, 512), `prefetch` (false; recorded only - no prefetch
+  logic in the engine contract), `hfToken` (""; per-request `Bearer` for HF, never
+  persisted by `HfClient`, sent over TLS only, `setDefaults` rebuilds the client on change).
+* **Rotation / process death.** No `StateFlow` is process-global; `RealEngine` re-reads
+  persisted `ModelDefaults`. Rotation keeps the `ViewModel`-scoped engine; process death
+  starts a fresh process with **no model loaded** (nothing to restore - mmap can't survive
+  `kill`); downloads are resumable `.part` files; `PeekCache` is on disk; profiler bench
+  cache is on disk; `LocalModelStore` rebuilds from `*.gguf`. The in-flight generation is
+  cancelled by process death; no checkpointing. RealEngine is `AutoCloseable` (`close()`
+  cancels its `CoroutineScope`, closes `HfClient`, does **not** eject - model eject is
+  explicit or service-driven).
+
+### 9.3 Device evidence
+
+**End-to-end `SMOKE_ENGINE`, `SmolLM2-135M-Instruct-Q2_K.gguf`, prompt + maxTokens=24:**
+
+```
+ENGINE defaults minCtx=2048 guardrail=Balanced kv=q8_0 threads=0 hfToken=none
+ENGINE load states=[Loading, Loaded]
+ENGINE loaded ctx=8192 batch=256 threads=4 loadMs=248.4 kvFallback=false badge=FullRamFit
+         why="0.1 GB model, 1.4 GB budget (60% of 2.4 GB available); hot 0.0 GB + KV 0.1 GB
+               + overhead 0.2 GB; weights, KV and overhead all fit in the budget;
+               context uses the full training length."
+ENGINE round 1 generated=24 tokPerSec=63.0 cancelled=false
+         text="I'm glad you're enjoying the new addition to your collection..."
+ENGINE eject wasLoaded=true 87.3 ms
+```
+
+**Airplane mode** (`svc wifi disable; svc data disable`; `Active default network: none`):
+load `loadMs=193.6`, generate 24 tokens at 61.4 tok/s, `cancelled=false`, eject. No network
+is touched on any inference path; airplane-mode chat after loading works.
+
+**Notification EJECT** (rebuilt debug; in-app `ejectIntent` + separate 60 s soak in flight):
+
+```
+notification EJECT wasLoaded=true 148.5 ms
+ENGINE generate error=generate failed: no model loaded      (in-flight call, not a crash)
+ENGINE eject wasLoaded=false 0.1 ms                          (final eject after notification)
+```
+
+**Telemetry probe** (8 emits while loaded, logcat `-v epoch`, ms between lines, after the
+pacing fix): 496, 532, 539, 482, 473, 479, 544 (average ~503); before the fix, baseline
+measured 566 / 608. `tokPerSec` is nonzero while a model is generating; `mem*` splits move;
+`cpuTempC`, `thermalStatus`, `batteryTempC`, `cpuName=SM7435`, `memTotalMb=7413`. (Note: the
+shell cannot start a non-exported service component; the debug `SMOKE_EJECT` relays the exact
+`ejectIntent`. A real user taps the notification action.)
+
+**30-minute soak** (final shipped sources; maxTokens=64; `soakSeconds=1800`; back-to-back
+`generate`; model stays loaded; no UI input; original M5 run on the first M5 build of this
+source tree; full raw log saved at `docs/m5-soak-logcat.txt`):
+
+```
+ENGINE soak rounds=1938 generated=119397 wall=1800094 ms cancelled=false
+       averageTokPerSec=66.33 rss=450620 kB hwm=470568 kB majflt=21 minflt=1645446
+ENGINE eject wasLoaded=true 54.6 ms rss=182892 kB hwm=470568 kB majflt=25
+       cpuTempC rises to ~52.3 and falls; battery ~34.7 °C; thermalStatus=None; no thermal limit
+ENGINE done rss=182892 kB hwm=470568 kB majflt=25
+```
+
+* No `FATAL`, no `Exception`, no `AndroidRuntime` frame for `com.universalllm`; process
+  remained alive; eject after 30 min returns `wasLoaded=true`; **no crash; no unbounded RSS
+  growth** (baseline ~180 MB ejected; ~450 MB loaded steady; peak `hwm` ~460 MB; back to
+  ~180 MB ejected; per-round `tokPerSec` stays in the 57-71 band, no drift; `majflt` at
+  soak end = 21, at eject = 25 - inference did not re-read weights from flash; `RSSFile`
+  mmap pages are separate from `RSSAnon`.)
+* Also ran on an earlier build the same checks on a short soak: `rss` returns to baseline.
+
+**Release** (`assembleRelease`, signed, built from this source):
+
+```
+app-release.apk  11,158,337 B
+apksigner verify           OK   (1 signer, APK Signature Scheme v2; locally generated
+                                 RSA-2048 key, 10,000-day validity; keystore at repo-root
+                                 `release.keystore`, passwords in `android-app/
+                                 keystore.properties`; both gitignored, machine-local;
+                                 not an app-store key)
+zipalign -c -P 16 4 ...    OK   (16 KB page size; also `zipalign` re-checked after each rebuild)
+release merged manifest    SMOKE entries = 0 ; INTERNET + FOREGROUND* + POST_NOTIFICATIONS present
+release has no debug-only  SmokeTestReceiver
+```
+`uninstall` (clean slate) → `install app-release.apk` → `am start` `.MainActivity`:
+launches; no `FATAL EXCEPTION` / `AndroidRuntime`; `pm path` resolves; process alive. Release
+native build uses `RelWithDebInfo` + `-O3` override per §4; 16 KB segment alignment verified
+(`zipalign -c -P 16`, and NDK 29 defaults; the `.so` `llvm-readelf` LOAD check passed in M1).
+
+### 9.4 Deviations / notes (also VERSIONS §9)
+
+1. **Types §12B names but doesn't define are "engine-defined"**, additive by policy:
+   `ChatMessage`, `SamplerParams`, `LoadConfig`, `LoadState`, `EjectResult`,
+   `GenerationStats`, `TokenEvent`, `ModelDefaults`, contract `TelemetrySnapshot`. (The M4
+   `telemetry.TelemetrySnapshot` internal shape was already documented; contract shape in §9.2.)
+   §12B lists `GgufFile.badge` non-null but M4 made it nullable ("not inspected"); M4
+   documents this. §12B `TelemetrySnapshot.tokPerSec` maps to live `decodeTokPerSec`, not an
+   average. Nothing in §12B was renamed; `EngineFacade` was renamed *away* at M4.
+2. **Settings screen / rotation / process-death UI** is Track U. Engine-side all §12B fields
+   exist, persist and sanitize; nothing else in the contract blocks them.
+3. **M5-specific UI extras** in BUILD_SPEC's M5 *milestone* (HF token, sampling defaults,
+   thread count, prefetch flag, calibration button, rotation, process death, signed release)
+   are engine-ready: `setDefaults`, `Profiler.profile(force=true)`, signed `app-release.apk`.
+   The prefetch flag is persisted but nothing in §12B reads it.
+4. **Notification permission** `POST_NOTIFICATIONS` is declared; a *runtime request* belongs
+   to the UI. Watchdog/eject FGS does not depend on notification visibility.
+5. **Release signing key** is local and throwaway; keystore + passwords are gitignored. CI
+   should inject a real key via `android-app/keystore.properties` pointing at a real
+   keystore; absent it, `assembleRelease` builds unsigned.
+6. **No wake-lock**; **watchdog floor 320 MiB** chosen below the planner reserve; watchdog
+   poll 2 s; FGS type `specialUse`; on Android 14+ `TRIM_MEMORY_RUNNING_*` no longer
+   delivered; `mallopt(M_PURGE)` + `posix_fadvise(DONTNEED)` on eject unchanged.
+7. `loadModel` hard-refuses `requested > autoFitCtx`; UI can read `LoadState.Failed`
+   `.explanation` for the planner's wording.
+
+### 9.5 Open items (unchanged, plus)
+
+* Staff-pick list pending `UI_BRIEF.md`; real 7B streaming telemetry (no 7B-class model fits
+  current free space; planner blocks at ~2.4 GB available; 4.68 GB shards verified removed);
+  `.so` repack A/B (`-nr`); multi-shard *remote* on phone; UI `FakeEngine`→`RealEngine`
+  swap + wiring `POST_NOTIFICATIONS` + `RealEngine` construction in the app DI (Track U);
+  repo `VERSIONS.md` pins unchanged; CRLF warnings harmless; `REPORT.md`/`UI_BRIEF.md`
+  still absent; `AGENT_SPEC.md` absent; `BUILD_SPEC.md` still authoritative.
+
+---
+
+## 10. What is *not* covered (honest limits)
+
+* No UI screens (engine track); no `FakeEngine` in this module; `MainActivity` is a stub.
+* No JNI `mlock`, no hard wake-lock, no `mmap=false`; no multi-context; no LoRA; no
+  quantization; no streaming token budget; no session persistence across process death; no
+  network beyond HF + model download; no hardware acceleration; no GPU; no i8mm/SVE; no
+  non-arm64 ABI.
+* OEM quirks on the realme (implicit broadcasts to a *non-foreground* app can be dropped by
+  Android freezing; explicit component + `am start` needed for shell tests; shell cannot
+  trigger a non-exported FGS action; `run-as` works only on debug builds).
+* First `loadModel` on a clean install runs profiler calibration unless the cache is warm;
+  subsequent loads reuse it (7-day flash/RAM bandwidth cache; rest refreshed per call).
+* `minflt`/RSS `hwm` in soak numbers are process-lifetime, not per-run; `majflt` totals are
+  process-lifetime; `memUsedByOsMb` is derived arithmetic, not a kernel measurement.

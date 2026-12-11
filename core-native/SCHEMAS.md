@@ -447,3 +447,108 @@ Networking failures surface as `HfClient.HfException` (an `IOException`):
 
 A gated repo is never retried automatically. The token, when supplied, is sent as
 `Authorization: Bearer ...`; it is not persisted by the engine.
+---
+
+## Engine contract `com.universalllm.app.engine.contract.Engine` - implemented (M5)
+
+The shared contract from BUILD_SPEC §12B; `FakeEngine` (UI track) and `RealEngine` implement
+it. Integration is one line. Flows are cold; collecting runs the work; `Flow` emission order
+is preserved; failures are emitted, not thrown; terminal events then completion.
+
+### Methods and event shapes
+
+```kotlin
+fun searchModels(query: String): Flow<List<ModelSummary>>
+fun modelDetail(repoId: String): Flow<ModelDetail>
+fun downloadModel(repoId: String, file: String): Flow<DownloadProgress>
+fun listLocalModels(): Flow<List<LocalModel>>
+fun deleteModel(path: String)
+fun loadModel(path: String, config: LoadConfig): Flow<LoadState>
+fun eject(): Flow<EjectResult>
+fun generate(messages: List<ChatMessage>, params: SamplerParams): Flow<TokenEvent>
+fun cancelGeneration()
+fun telemetry(): Flow<TelemetrySnapshot>
+fun getDefaults(): Flow<ModelDefaults>
+fun setDefaults(defaults: ModelDefaults)
+```
+
+```kotlin
+// LocalModel/ModelSummary/ModelDetail/GgufFile/DownloadProgress/Badge shapes: §M4 above.
+data class ChatMessage(role, content)              // system | user | assistant
+data class SamplerParams(temperature=0.7, topP=0.95, topK=40, minP=0.05,
+                         repeatPenalty=1.1, maxTokens=512, seed=-1)
+// seed=-1 => random; temperature=0 => greedy; clamps as in VERSIONS §9.
+data class LoadConfig(nCtx=null, nThreads=null, guardrail="Balanced", kvType="q8_0")
+// nCtx=null=>AutoFit; reject requested > autoFitCtx; nThreads=null=>default; clamp 1..16.
+// kvType: q8_0 (default) | q4_0 | f16 (native kvFallback falls back and reports).
+
+sealed interface LoadState {
+  data class Loading(path)
+  data class Loaded(path, ctx, nBatch, nThreads, loadMs, kvFallback, badge: Badge?,
+                    explanation)
+  data class Failed(error, explanation? = null)
+}
+
+data class EjectResult(wasLoaded, ms)
+data class GenerationStats(promptTokens, generatedTokens, prefillMs, decodeMs, tokPerSec,
+                           cancelled)
+sealed interface TokenEvent {
+  data class Token(text); data class Done(stats); data class Error(message)
+}
+// generate emits N Token events then exactly one Done or Error. Token.text is valid UTF-8;
+// chunk boundaries are *not* word boundaries; concatenated Token.text == full answer.
+// Done.tokPerSec is generatedTokens / decodeMs * 1000 for this call.
+
+data class TelemetrySnapshot(                    // every field §12B, MiB units
+  cpuName, cpuTempC, thermalStatus, memTotalMb, memUsedByOsMb, memUsedByModelMb, memFreeMb,
+  modelResidentMb, modelMappedMb, flashReadMBps, majorFaultsPerSec, processCpuPct,
+  batteryTempC, tokPerSec)
+// emitted every 500 ms while collected; first emission primes deltas. Unavailable OEM data
+// reads 0 / "Unknown", never throws. memUsedByModelMb=memResident when loaded; memFreeMb is
+// MemAvailable; modelMappedMb is mmap page cache (RssFile); modelResidentMb is RssAnon;
+// tokPerSec is current decode rate, 0 when idle; flashReadMBps is d(flash read bytes)/dt.
+
+data class ModelDefaults(                        // persisted (SharedPreferences, JSON v1)
+  minAutoFitCtx=2048, guardrail="Balanced", kvType="q8_0", threads=0,
+  temperature=0.7, topP=0.95, topK=40, maxTokens=512, prefetch=false, hfToken="")
+```
+
+### `RealEngine` mapping
+
+* `loadModel`: `GgufInspector` + shard scan → `Profiler` → `Planner.plan`. `plan.canLoad`
+  gates; `explanation` is the planner's plain-language reason; `badge` = `plan.badge`;
+  `ctx`/`nBatch`/`nThreads` from native echo; `nBatch=256`; `nCtx=plan.autoFitCtx`;
+  `nThreads` = defaults.threads || performanceCores; `kvType` wire name `q8_0`/`q4_0`/`f16`;
+  `guardrail` `Off|Relaxed|Balanced|Strict`. Rejects unreadable path, planner refusal,
+  `requested > autoFitCtx`. Only one loaded model; a new `loadModel` replaces the old.
+  `LoadedModel.clear()` then native `freeEngineLocked()` happens inside native
+  `loadModel`; on failure nothing remains loaded. `InferenceService.start`. `recordUse`.
+* `eject`: native `eject` (free ctx -> model -> `llama_backend_free`, `mallopt(M_PURGE)`;
+  `dropFileCache` for mmap on eject per M2); `LoadedModel.clear`; `InferenceService.stop`.
+  `wasLoaded`. Safe when nothing loaded.
+* `generate`: `NativeEngine` chat template + sampler; `cancelled` from native;
+  `tokensGenerated` counts session; no model / no user message / empty list -> `Error`.
+* `telemetry` internal source `TelemetrySampler`; sample `tokensGenerated`,
+  `LoadedModel.bytes`; output mapping documented above.
+* `modelsDir = filesDir/models`. Defaults `SharedPreferences("ullm-engine")`.
+  `DefaultsCodec.encode/decode` - `v=1`, sanitize clamps, unknown enum -> default, corrupt
+  JSON -> defaults, `hfToken` trim. `setDefaults` persists sanitized; token change rebuilds
+  `HfClient`. `hfToken` is passed per request as `Authorization: Bearer`, never written by
+  `HfClient`, never logged. `prefetch` stored only. `staffPick` always `false` unless a list
+  is provided (empty pending `UI_BRIEF.md`).
+* Errors from `GgufInspector`, `Planner`, native `EngineException`, `IOException`, OOM-ish
+  `Throwable` are converted to `Failed`/`Error`/`DownloadState.Failed`; `CancellationException`
+  from coroutine cancellation is rethrown, not misreported as an inference error. Inside
+  native, every JNI returns `{"v":1,"ok":false,"error":...}`; no `abort`, no exception
+  escapes.
+
+### `InferenceService`
+
+`specialUse` FGS; `ACTION_START`, `ACTION_EJECT`; `ejectIntent(context)`. Ongoing
+notification channel `ullm_inference`, title "Model ready", one **Eject** action
+`PendingIntent.getService(... FLAG_UPDATE_CURRENT | FLAG_IMMUTABLE)`, reopen intent; alert
+channel `ullm_alerts`. No wake lock. Watchdog 2 s `getMemoryInfo`: eject when `lowMemory`
+or `availMem < 320 MiB`; clear `LoadedModel`; `postAlert`. `onLowMemory`, `onTrimMemory`,
+`stopSelf`. `POST_NOTIFICATIONS` declared (UI requests). `start` catches
+background-start restrictions. Same process as engine; service `EJECT` / auto-eject shares
+native engine + `LoadedModel` with `RealEngine`.

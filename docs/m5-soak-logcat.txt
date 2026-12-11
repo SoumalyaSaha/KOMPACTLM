@@ -1,0 +1,11 @@
+﻿--------- beginning of main
+12-11 15:20:32.095 30957 32255 I ULLM    : ENGINE round 1750 generated=64 tokPerSec=66.7801 cancelled=false text="The sea, a vast and mysterious expanse of blue that stretches out before us like an endless canvas. "
+12-11 15:21:17.360 30957 32255 I ULLM    : ENGINE round 1800 generated=23 tokPerSec=69.2918 cancelled=false text="The sea, a vast and mysterious realm that stretches across the horizon, pulsing with life beneath it"
+12-11 15:22:06.826 30957 32255 I ULLM    : ENGINE round 1850 generated=64 tokPerSec=68.6923 cancelled=false text="The sea, a vast and mysterious expanse of blue that stretches out before us like an endless canvas. "
+12-11 15:22:52.485 30957 32255 I ULLM    : ENGINE round 1900 generated=64 tokPerSec=69.7723 cancelled=false text="The sea, a vast and mysterious place that stretches across the horizon, its waves crashing against t"
+12-11 15:23:27.868 30957 32255 I ULLM    : ENGINE soak rounds=1938 generated=119397 wall=1800094 ms cancelled=false averageTokPerSec=66.33 last="The sea, a vast and mysterious place that stretches across the horizon, its waves crashing against t" rss=450620 kB hwm=470568 kB majflt=21 minflt=1645446
+12-11 15:23:27.905 30957 32255 I ULLM    : ENGINE telemetry cpu=SM7435 cpuTemp=52.3C thermal=None memTotal=7413MiB os=4794 model=241 free=2378 resident=241 mapped=180 flash=0.0MiB/s majflt/s=0.0 cpu%=0.0 batt=33.8C tok/s=0.0
+12-11 15:23:28.465 30957 32255 I ULLM    : ENGINE telemetry cpu=SM7435 cpuTemp=45.5C thermal=None memTotal=7413MiB os=4793 model=243 free=2377 resident=243 mapped=180 flash=0.0MiB/s majflt/s=3.7593985 cpu%=7.518797 batt=33.8C tok/s=0.0
+12-11 15:23:29.067 30957 32255 I ULLM    : ENGINE telemetry cpu=SM7435 cpuTemp=44.4C thermal=None memTotal=7413MiB os=4791 model=244 free=2378 resident=244 mapped=180 flash=0.0MiB/s majflt/s=0.0 cpu%=16.10018 batt=33.8C tok/s=0.0
+12-11 15:23:29.140 30957 32255 I ULLM    : ENGINE eject wasLoaded=true 54.6345 ms rss=182892 kB hwm=470568 kB majflt=25 minflt=1646979
+12-11 15:23:29.146 30957 32255 I ULLM    : ENGINE done rss=182892 kB hwm=470568 kB majflt=25 minflt=1646990

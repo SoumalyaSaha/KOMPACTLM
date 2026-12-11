@@ -12,6 +12,12 @@ import com.universalllm.app.engine.Json
 import com.universalllm.app.engine.NativeEngine
 import com.universalllm.app.engine.contract.DownloadProgress
 import com.universalllm.app.engine.contract.DownloadState
+import com.universalllm.app.engine.contract.ChatMessage
+import com.universalllm.app.engine.contract.LoadConfig
+import com.universalllm.app.engine.contract.LoadState
+import com.universalllm.app.engine.contract.SamplerParams
+import com.universalllm.app.engine.contract.TokenEvent
+import com.universalllm.app.engine.RealEngine
 import com.universalllm.app.engine.download.ModelDownloader
 import com.universalllm.app.engine.gguf.Classifier
 import com.universalllm.app.engine.gguf.GgufInspector
@@ -22,6 +28,9 @@ import com.universalllm.app.engine.planner.Planner
 import com.universalllm.app.engine.store.LocalModelStore
 import com.universalllm.app.engine.telemetry.TelemetrySampler
 import java.io.File
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -86,6 +95,55 @@ class SmokeTestReceiver : BroadcastReceiver() {
                     Log.e(TAG, "PLAN failed: ${t.javaClass.simpleName}: ${t.message}", t)
                 }
             }, "ullm-plan").start()
+            return
+        }
+        if (action == ACTION_SMOKE_ENGINE) {
+            val model = intent.getStringExtra("model")
+            if (model.isNullOrBlank()) {
+                Log.e(TAG, "ENGINE: missing --es model")
+                return
+            }
+            val prompt = intent.getStringExtra("prompt") ?: "Say hello in five words."
+            val maxTokens = intent.getIntExtra("maxTokens", 48)
+            val soakSeconds = intent.getIntExtra("soakSeconds", 0)
+            Thread({
+                try {
+                    runEngine(context, model, prompt, maxTokens, soakSeconds)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "ENGINE failed: ${t.javaClass.simpleName}: ${t.message}", t)
+                }
+            }, "ullm-engine").start()
+            return
+        }
+        if (action == ACTION_SMOKE_TELEMETRY) {
+            val model = intent.getStringExtra("model")
+            if (model.isNullOrBlank()) { Log.e(TAG, "TELEMETRY: missing model"); return }
+            Thread({
+                val engine = RealEngine(context)
+                try {
+                    runBlocking { engine.loadModel(model, LoadConfig()).toList() }
+                    runBlocking {
+                        engine.telemetry().take(8).collect {
+                            // Bare timestamps; logcat -v epoch prints actual arrival time.
+                            Log.i(TAG, "TELEMETRY-PROBE tok/s=${it.tokPerSec}")
+                        }
+                    }
+                    runBlocking { engine.eject().first() }
+                } catch (t: Throwable) { Log.e(TAG, "TELEMETRY failed: ${t.message}") }
+                finally { engine.close() }
+            }, "ullm-telemetry").start()
+            return
+        }
+        if (action == ACTION_SMOKE_EJECT) {
+            // Sends the notification EJECT intent from inside the app process. Release
+            // notifications hold exactly this PendingIntent; the shell cannot start a
+            // non-exported service component, so this is how the harness reaches it.
+            try {
+                context.startService(com.universalllm.app.service.InferenceService.ejectIntent(context))
+                Log.i(TAG, "EJECT intent dispatched")
+            } catch (t: Throwable) {
+                Log.e(TAG, "EJECT intent failed: ${t.message}")
+            }
             return
         }
         if (action == ACTION_SMOKE_HF) {
@@ -376,6 +434,127 @@ class SmokeTestReceiver : BroadcastReceiver() {
         Log.i(TAG, "PLAN done in ${SystemClock.elapsedRealtime() - started} ms")
     }
 
+    // ---- RealEngine (§12B) -------------------------------------------------------------------
+
+    /**
+     * Exercises the public contract end to end: defaults -> planner-gated load -> streaming
+     * generation -> telemetry -> eject. `soakSeconds` repeats generation back to back for the
+     * M5 soak acceptance (0 = one answer).
+     */
+    private fun runEngine(
+        context: Context,
+        path: String,
+        prompt: String,
+        maxTokens: Int,
+        soakSeconds: Int,
+    ) {
+        val engine = RealEngine(context)
+        try {
+            val defaults = runBlocking { engine.getDefaults().first() }
+            Log.i(
+                TAG,
+                "ENGINE defaults minCtx=${defaults.minAutoFitCtx} guardrail=${defaults.guardrail} " +
+                    "kv=${defaults.kvType} threads=${defaults.threads} " +
+                    "hfToken=${if (defaults.hfToken.isBlank()) "none" else "set"}",
+            )
+
+            val states = runBlocking { engine.loadModel(path, LoadConfig()).toList() }
+            val loaded = states.filterIsInstance<LoadState.Loaded>().lastOrNull()
+            Log.i(TAG, "ENGINE load states=${states.map { it.javaClass.simpleName }}")
+            if (loaded == null) {
+                val failed = states.filterIsInstance<LoadState.Failed>().lastOrNull()
+                Log.e(TAG, "ENGINE load failed: ${failed?.error} explanation=${failed?.explanation}")
+                return
+            }
+            Log.i(
+                TAG,
+                "ENGINE loaded ctx=${loaded.ctx} batch=${loaded.nBatch} threads=${loaded.nThreads} " +
+                    "loadMs=${loaded.loadMs} kvFallback=${loaded.kvFallback} badge=${loaded.badge} " +
+                    "why=\"${loaded.explanation}\"",
+            )
+
+            val started = SystemClock.elapsedRealtime()
+            var rounds = 0
+            var generated = 0
+            var cancelled = false
+            var lastText = ""
+            do {
+                rounds++
+                val text = StringBuilder()
+                var done: TokenEvent.Done? = null
+                var error: String? = null
+                runBlocking {
+                    engine.generate(
+                        listOf(ChatMessage("user", prompt)),
+                        SamplerParams(maxTokens = maxTokens, temperature = 0.2f),
+                    ).collect { event ->
+                        when (event) {
+                            is TokenEvent.Token -> text.append(event.text)
+                            is TokenEvent.Done -> done = event
+                            is TokenEvent.Error -> error = event.message
+                        }
+                    }
+                }
+                val err = error
+                if (err != null) {
+                    Log.e(TAG, "ENGINE generate error=$err")
+                    break
+                }
+                val stats = done
+                if (stats == null) {
+                    Log.e(TAG, "ENGINE generate produced no terminal event")
+                    break
+                }
+                generated += stats.stats.generatedTokens
+                cancelled = cancelled || stats.stats.cancelled
+                lastText = text.toString()
+                if (rounds <= 3 || rounds % 50 == 0) {
+                    Log.i(
+                        TAG,
+                        "ENGINE round $rounds generated=${stats.stats.generatedTokens} " +
+                            "tokPerSec=${stats.stats.tokPerSec} cancelled=${stats.stats.cancelled} " +
+                            "text=\"${lastText.take(100).replace("\n", "\\n")}\"",
+                    )
+                }
+            } while (soakSeconds > 0 &&
+                SystemClock.elapsedRealtime() - started < soakSeconds * 1000L
+            )
+
+            val wallMs = SystemClock.elapsedRealtime() - started
+            Log.i(
+                TAG,
+                "ENGINE soak rounds=$rounds generated=$generated wall=$wallMs ms " +
+                    "cancelled=$cancelled averageTokPerSec=" +
+                    String.format("%.2f", if (wallMs > 0) generated * 1000.0 / wallMs else 0.0) +
+                    " last=\"${lastText.take(100).replace("\n", "\\n")}\" ${rssLine()}",
+            )
+
+            runBlocking {
+                engine.telemetry().take(3).collect { t ->
+                    Log.i(
+                        TAG,
+                        "ENGINE telemetry cpu=${t.cpuName} cpuTemp=${t.cpuTempC}C " +
+                            "thermal=${t.thermalStatus} memTotal=${t.memTotalMb}MiB " +
+                            "os=${t.memUsedByOsMb} model=${t.memUsedByModelMb} " +
+                            "free=${t.memFreeMb} resident=${t.modelResidentMb} " +
+                            "mapped=${t.modelMappedMb} flash=${t.flashReadMBps}MiB/s " +
+                            "majflt/s=${t.majorFaultsPerSec} cpu%=${t.processCpuPct} " +
+                            "batt=${t.batteryTempC}C tok/s=${t.tokPerSec}",
+                    )
+                }
+            }
+
+            val eject = runBlocking { engine.eject().first() }
+            Log.i(
+                TAG,
+                "ENGINE eject wasLoaded=${eject.wasLoaded} ${eject.ms} ms ${rssLine()}",
+            )
+        } finally {
+            engine.close()
+            Log.i(TAG, "ENGINE done ${rssLine()}")
+        }
+    }
+
     // ---- Hugging Face (§8) ------------------------------------------------------------------
 
     /**
@@ -582,5 +761,8 @@ class SmokeTestReceiver : BroadcastReceiver() {
         const val ACTION_SMOKE_PROFILE = "com.universalllm.app.SMOKE_PROFILE"
         const val ACTION_SMOKE_PLAN = "com.universalllm.app.SMOKE_PLAN"
         const val ACTION_SMOKE_HF = "com.universalllm.app.SMOKE_HF"
+        const val ACTION_SMOKE_ENGINE = "com.universalllm.app.SMOKE_ENGINE"
+        const val ACTION_SMOKE_EJECT = "com.universalllm.app.SMOKE_EJECT"
+        const val ACTION_SMOKE_TELEMETRY = "com.universalllm.app.SMOKE_TELEMETRY"
     }
 }

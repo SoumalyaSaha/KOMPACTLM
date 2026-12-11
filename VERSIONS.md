@@ -274,3 +274,97 @@ files without `lfs.oid` are marked unverified rather than trusted.
 6. **A failed shard keeps finished shards and the current `.part`.** Progress events carry the
    partial byte count (the first version reported 0 after a real 22 MB abort; fixed and tested).
 
+
+---
+
+## 9. M5 pins and evidence (public Engine, InferenceService, RealEngine, release APK)
+
+**No new external dependencies.** OkHttp 4.12.0, kotlinx-coroutines 1.10.2 (+ test) from §8
+reused; `kotlinx-coroutines-android`; nothing added. Toolchain pins unchanged. `minSdk`/
+`targetSdk`/`compileSdk`, NDK, llama.cpp, Kotlin, AGP, Gradle unchanged.
+
+**New code:** `engine/contract/Engine.kt`, `engine/RealEngine.kt`, `engine/LoadedModel.kt`,
+`engine/util/DefaultsCodec.kt`, `service/InferenceService.kt`. AndroidManifest adds
+`FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS`;
+`InferenceService` `specialUse`. (`FOREGROUND_SERVICE_SPECIAL_USE` requires API 34; runtime
+guards are harmless on 28. `startForegroundService` used on API 26+.)
+
+**Release signing.** `android-app/build.gradle.kts` reads optional
+`android-app/keystore.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`;
+relative `storeFile` resolved against `android-app/`). Absent it, `assembleRelease` builds
+unsigned. Local verification key generated 2026-12-11 with `keytool -genkeypair -keyalg
+RSA -keysize 2048 -validity 10000`, stored at repo-root `release.keystore`; passwords live
+only in `keystore.properties`. `*.keystore`, `*.jks`, `keystore.properties` are gitignored
+(already). ApkSigner scheme verified: **v2**. CI should point the same four properties at a
+real key; **this keystore is not an app-store key.**
+
+**Release output.** `android-app/app/build/outputs/apk/release/app-release.apk`, 11,158,337 B,
+versionName 0.1.0, versionCode 1, arm64-v8a, `isMinifyEnabled=false` (R8 not used; ProGuard
+rules are referenced but inert). Verified on the phone:
+
+| Check | Result |
+|---|---|
+| `zipalign -c -P 16 4 app-release.apk` | **Verification successful** (16 KB pages; also re-checked after every rebuild) |
+| `.so` `llvm-readelf` LOAD alignment | verified in M1; NDK 29 packages 16 KB-aligned segments; `useLegacyPackaging=false` |
+| `apksigner verify` | 1 signer, APK Signature Scheme v2 |
+| release merged manifest | `SMOKE_*` entries = **0**; `INTERNET`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS` present; `InferenceService` present |
+| clean install | `adb uninstall`; `adb install`; `am start` `.MainActivity`; no `FATAL EXCEPTION` / `AndroidRuntime`; app alive |
+
+**Tests.** Host suite **170/170** (M4 164 + M5 `DefaultsCodecTest` 6). New M5 tests:
+clamping, enum/case fallback, corrupt JSON, `minAutoFitCtx`/`threads`/`temperature`/`topP`/
+`topK`/`maxTokens` ranges, `hfToken` trim, `kvTypeOrNull` wire names, round-trip of every
+field.
+
+**Device acceptance.** realme RMX3990 (`e3e8175b`), debug + release, 2026-12-11:
+
+| Requirement | Result |
+|---|---|
+| 30-minute chat soak without crash | **PASS**: 1,800 s, 1,938 rounds, 119,397 tokens, 66.3 avg tok/s, no crash/exception, no unbounded RSS growth, eject clean (§ HANDOFF 9.3); raw log `m5-soak-logcat.txt` |
+| Airplane-mode chat after loading | **PASS**: wifi + data off, `Active default network: none`, load + generate + eject |
+| Release APK on a clean device | **PASS**: `uninstall`, signed `app-release.apk`, launch, no crash (chat verified on debug with same source) |
+| `zipalign -c -P 16` release | **PASS** |
+| Loaded + notification EJECT | `notification EJECT wasLoaded=true`, `LoadedModel.clear`, in-flight call ends `no model loaded` (not a crash); service `stopSelf`; verified `ejectIntent`. Shell cannot invoke non-exported service; debug `SMOKE_EJECT` relays it; a user taps the notification. |
+| Telemetry 500 ms | measured intervals 473-544 ms, average ~503 ms, after `delay(500 - spent)`; fields per §12B; `tokPerSec` live |
+
+**Deviations (deliberate):**
+
+1. **No wake-lock.** Special-use FGS only; Android battery hygiene; inference is foreground
+   usage. Watchdog eject is what protects memory pressure, not a keep-awake.
+2. **Watchdog floor `FLOOR_BYTES` = 320 MiB** + `info.lowMemory`; poll 2 s; because
+   Android 14+ no longer delivers `TRIM_MEMORY_RUNNING_*`, `onTrimMemory` uses the *COMPLETE*
+   (80) constant; `onLowMemory` also ejects. `am send-trim-memory` is *not* accepted evidence
+   (§M4 note); the real check would pressure memory.
+3. **Memory watchdog threshold vs planner:** planner refuses loads above guardrail; watchdog
+   ejects an already-loaded model under pressure. `GuardrailPreset.Off` still can't stop the
+   watchdog (it protects *other* apps; the user can reload).
+4. **`POST_NOTIFICATIONS` declared, not requested** by the engine; Track U requests it.
+   Ongoing notification invisible without grant; FGS unaffected.
+5. **`Engine` contract:** 12 §12B methods implemented; 9 extra engine-defined types added,
+   none renamed; additive fields allowed. `GgufFile.badge` remains nullable (M4).
+   `ModelDefaults.prefetch` persisted, unused in-engine. `EjectResult` in contract is
+   `com.universalllm.app.engine.contract.EjectResult`; the JNI `NativeEngine.EjectResult`
+   stays internal. `telemetry.TelemetrySnapshot` (internal) vs contract `TelemetrySnapshot`
+   (public): mapped field-by-field; `tokPerSec = decodeTokPerSec`. `Badge` typealias to
+   `FitBadge`. `modelMiB`, `RSSFile` vs `RSSAnon` correctly split. `memUsedByOsMb` derived.
+   `memTotalMb`, `memFreeMb`, `memUsedByModelMb`, `modelResidentMb`, `modelMappedMb` are MiB
+   not kB. Flow shapes per §12B; no StateFlow leaks internal type.
+6. **Process death:** persisted defaults + resumable downloads + rebuildable library; model
+   must be reloaded; `LoadedModel` resets; native state dies with process; in-flight
+   generation not checkpointed. Rotation-safe (no engine globals per screen).
+7. **`cancelGeneration`** cancels native; returns `Done(cancelled=true)`, not an error, when
+   the native call was in progress. `generate` after eject returns `TokenEvent.Error`. No
+   stop-word or safety filtering added. No token truncation beyond `maxTokens`. No rate
+   limiting. No conversation persistence. No `system` role injection. `ChatMessage.role`
+   passed through (native chat template applies); roles `system`,`user`,`assistant`.
+   `seed` `-1` → random; `temperature=0` → greedy.
+8. **`loadModel` refusals are not `Failed(exception)` but `Failed(error, explanation?)`.**
+   `requested > autoFitCtx` refuses; `requested < 512` clamps (was `coerceIn`); `nThreads`
+   clamps 1-16. `kvType`/`guardrail` unknown → defaults. `minAutoFitCtx` only shifts the
+   planner's floor. `nBatch=256` fixed (matches planner `ubatch`). `nCtx=null` → AutoFit.
+9. **Scope:** `RealEngine.externalDirectory()` returns the optional external dir but
+   downloads/library stay internal (M4). `modelsDirectory()` exposed for UI display.
+   `EngineFacade` (old `Engine` object) remains for benchmarks, not renamed back.
+
+**Open (from HANDOFF §9.5).** UI integration; `POST_NOTIFICATIONS` request; calibration
+button (`Profiler.profile(force=true)`); `prefetch`; staff picks; real 7B; `.so` `-nr`
+repack; `FakeEngine` swap.
