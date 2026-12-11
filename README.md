@@ -2,35 +2,116 @@
 
 Runs GGUF models fully offline on an arm64 Android phone. Weights are `mmap`'d
 read-only from the GGUF file and paged in by the kernel, so models larger than
-RAM still load — they just stream from flash and run slowly.
+RAM still load — they just stream from flash and run slowly. Models that don't
+fit at all are refused **before** loading, with a planner explanation, rather
+than crashing.
 
-This repository is the **engine track** (BUILD_SPEC §12B). The UI screens are a
-separate track built against the `Engine` interface in §12B.
+This repository is the **engine track** (BUILD_SPEC §12B). No UI screens are
+built here. UI integration is one line: `FakeEngine` → `RealEngine`, against the
+`Engine` interface below. The UI track also owns rotation wiring, runtime
+permissions (incl. `POST_NOTIFICATIONS`), `prefetch`, calibration buttons and
+staff picks.
 
 ## Status
 
 | Milestone | State |
 |---|---|
-| S0 spike (device feasibility) | **PASS** — see [HANDOFF.md](HANDOFF.md) |
-| M1 workspace + build chain | **DONE** — APK installs, JNI reports llama 1.1.1, 16 KB aligned, `-O3` |
-| M2 inspector / engine / eject | not started |
-| M3 planner / profiler / telemetry | not started |
+| S0 spike (device feasibility) | **PASS** |
+| M1 workspace + native build + JNI | **DONE** — APK installs, llama 1.1.1, 16 KB aligned, `-O3`, NEON/DotProd/FP16 |
+| M2 GGUF inspector, engine, eject, cancel | **DONE** — token-exact streaming, KV packing, `dropFileCache`, `mallopt`, RSS recovery |
+| M3 planner + profiler + telemetry + smoke | **DONE** — Dense/SparseMoE/Lookup classifier, AutoFit, KV solver, badges, streaming detector; accuracy checks passed |
+| M4 HF Explore + resumable downloads + library + persistence | **DONE** — search, repo detail, pre-download fit badges, header peek cache, shard sets, `.part` resume, SHA-256 vs `lfs.oid`, split-aware store, `HfClient` + token, `SMOKE_HF`; multi-shard tests |
+| M5 public `Engine`, `RealEngine`, `InferenceService`, hardening, signed release | **DONE** — 30-min soak, airplane mode, notification EJECT, telemetry 500 ms, defaults persistence + sanitization, process-death safe, signed `app-release.apk`, `zipalign -c -P 16`, clean install |
 
-## Read first
+**170/170** host tests. Full evidence: [HANDOFF.md](HANDOFF.md); pins:
+[VERSIONS.md](VERSIONS.md); shapes: `core-native/SCHEMAS.md`. Committed `M1`…`M5`
+commits pushed to `origin/main`. Known limits are listed honestly in HANDOFF §9/§10
+and VERSIONS §9; `BUILD_SPEC.md` remains authoritative; `AGENT_SPEC.md`,
+`UI_BRIEF.md`, `REPORT.md` are not in this repo.
 
-- [BUILD_SPEC.md](BUILD_SPEC.md) — authoritative spec.
-- [HANDOFF.md](HANDOFF.md) — what is done, what is measured, what is known broken.
-- [VERSIONS.md](VERSIONS.md) — pinned toolchain, device baseline, route decision.
+## The contract (§12B)
+
+```kotlin
+interface Engine {
+  fun searchModels(query: String): Flow<List<ModelSummary>>
+  fun modelDetail(repoId: String): Flow<ModelDetail>
+  fun downloadModel(repoId: String, file: String): Flow<DownloadProgress>
+  fun listLocalModels(): Flow<List<LocalModel>>
+  fun deleteModel(path: String)
+  fun loadModel(path: String, config: LoadConfig): Flow<LoadState>
+  fun eject(): Flow<EjectResult>
+  fun generate(messages: List<ChatMessage>, params: SamplerParams): Flow<TokenEvent>
+  fun cancelGeneration()
+  fun telemetry(): Flow<TelemetrySnapshot>   // 500 ms
+  fun getDefaults(): Flow<ModelDefaults>
+  fun setDefaults(defaults: ModelDefaults)
+}
+```
+
+```kotlin
+val engine: Engine = RealEngine(context)
+```
+
+* Nothing throws at the UI; failures are `LoadState.Failed`, `TokenEvent.Error`,
+  `DownloadProgress(Failed)`. Terminal events then completion.
+* `loadModel` picks AutoFit ctx when `nCtx == null`, kv `q8_0`, Balanced,
+  perf-core threads; refuses when `plan.canLoad == false` or
+  `nCtx > autoFitCtx`, with `explanation`. One model at a time; `eject` frees
+  ctx → model → backend; `mlock` is not used; mmap, not copies.
+* `generate` renders the model's chat template; emits `Token`s (valid UTF-8;
+  chunk boundaries aren't word boundaries) then exactly one `Done`/`Error`;
+  `cancelled` flag; `cancelGeneration` safe any time.
+* `GgufFile.badge` is `null` until the header is peeked; recommended quant
+  order Q4_K_M → IQ4_XS → Q4_K_S → Q5_K_M → Q3_K_M → Q8_0 → Q6_K → F16.
+* `ModelDefaults` persists sanitized; `hfToken` sent as `Authorization: Bearer`
+  only; never logged.
+* `TelemetrySnapshot` fields per §12B; unavailable OEM data reads 0/"Unknown".
+
+### `InferenceService`
+
+`specialUse` foreground service started on load, stopped on eject; ongoing
+notification with **Eject**; no wake-lock; polled `getMemoryInfo()` watchdog
+ejects below 320 MiB available or `lowMemory`; `onLowMemory` / `onTrimMemory`;
+optional `POST_NOTIFICATIONS`. Model, defaults and partial downloads are
+persisted; process death leaves nothing loaded but reloads cleanly; resumable
+`.part` downloads + rebuildable library; no in-flight checkpoint.
 
 ## Layout
 
 ```
 core-native/            llama.cpp (pinned submodule v1.1.1) + thin JNI
-  jni/                  universal_llm.cpp — load/generate/cancel/eject
-  SCHEMAS.md            JSON payload contracts
-android-app/            Gradle project
-  app/                  minimal app; UI screens are Track U
+  jni/                  universal_llm.cpp — load/generate/cancel/eject + probes
+  SCHEMAS.md            JSON payload contracts + §12B contract docs
+android-app/
+  app/src/main/java/com/universalllm/app/
+    engine/
+      contract/         Engine + §12B shapes
+      RealEngine.kt
+      LoadedModel.kt
+      NativeEngine.kt   JNI wrapper
+      Utf8Accumulator.kt
+      Engine.kt         `EngineFacade` JSON facade + JsonValue (object renamed at M4)
+      gguf/             incremental GGUF parser + classifier + shards
+      planner/          Planner, KV solver, Guardrail, FitBadge
+      profiler/         /proc + statvfs + flash/RAM bench + cache + CPU topology
+      telemetry/        /proc/self snapshot + streaming detector
+      hf/               HfClient, RemoteModels, parsing, peek cache
+      download/         ModelDownloader (sequential shards, Range resume, SHA-256)
+      store/            LocalModelStore (split-aware + lastUsed)
+      util/             Text + DefaultsCodec
+    service/            InferenceService
+    MainActivity.kt
+  app/src/debug/        SmokeTestReceiver harness (debug-only)
+docs/                   evidence (m5-soak-logcat.txt)
 ```
+
+### Engine JSON schemas
+
+Native schemas `version`, `loadModel`, `generate`, `cancel`, `eject`,
+`dropFileCache`, `benchFileRead`, `benchRamBandwidth`; Kotlin `parseGgufPrefix`,
+`inspectLocal`, `profileDevice`, `plan`, `telemetry`. Every JSON return carries
+`"v":1`; errors are `{"v":1,"ok":false,"error":...}`; nothing throws or aborts
+across JNI.
 
 ## Build
 
@@ -38,16 +119,60 @@ android-app/            Gradle project
 $env:JAVA_HOME = 'D:\Android\jdk17'
 $env:ANDROID_HOME = 'D:\Android\sdk'
 cd android-app
+.\gradlew.bat testDebugUnitTest
 .\gradlew.bat assembleDebug
 adb install -r app\build\outputs\apk\debug\app-debug.apk
-adb logcat -s ULLM
+adb logcat -s ULLM ULLM-native
 ```
 
-Pinned: AGP 8.13.2, Gradle 8.14.3, Kotlin 2.2.20, NDK 29.0.14206865, compileSdk 36,
-minSdk 28, arm64-v8a only.
+```powershell
+# Debug smoke harness (no UI needed). Always `adb shell am start -n com.universalllm.app/.MainActivity`
+# first; prefer explicit `-n com.universalllm.app/.SmokeTestReceiver`.
+adb shell "am broadcast -n com.universalllm.app/.SmokeTestReceiver -a com.universalllm.app.SMOKE_ENGINE --es model /data/user/0/com.universalllm.app/files/models/x.gguf --es prompt 'Say hi' --ei maxTokens 32 --ei soakSeconds 0"
+# SMOKE, SMOKE_CYCLE, SMOKE_SUSTAIN, SMOKE_LOAD, SMOKE_CANCEL, SMOKE_PROFILE,
+# SMOKE_PLAN, SMOKE_HF, SMOKE_ENGINE, SMOKE_EJECT, SMOKE_TELEMETRY
+```
+
+### Release
+
+```powershell
+.\gradlew.bat assembleRelease
+& "$env:ANDROID_HOME\build-tools\36.0.0\zipalign.exe" -c -P 16 4 app\build\outputs\apk\release\app-release.apk
+& "$env:ANDROID_HOME\build-tools\36.0.0\apksigner.bat" verify app\build\outputs\apk\release\app-release.apk
+```
+
+Optional `android-app/keystore.properties` (gitignored):
+
+```properties
+storeFile=../release.keystore      # relative to android-app/; absolute ok
+storePassword=...
+keyAlias=...
+keyPassword=...
+```
+
+Without it `assembleRelease` still builds, unsigned. `*.keystore`, `*.jks`,
+`keystore.properties` are gitignored; verification keystores are machine-local,
+not app-store keys. Release has no smoke receivers, no SMOKE actions; no 16 KB
+alignment violations; NDK 29; `useLegacyPackaging=false`.
+
+Pinned: AGP 8.13.2, Gradle 8.14.3, Kotlin 2.2.20, JDK 17, NDK 29.0.14206865,
+CMake 3.22.1, llama.cpp v1.1.1 `1579b02545274244eb159d204218d8dfab37baf0`,
+OkHttp 4.12.0, kotlinx-coroutines 1.10.2, buildTools 36.0.0, compileSdk 36,
+minSdk 28, targetSdk 36, arm64-v8a only. `.so` uses static `c++_static`;
+`mmap`, no hard `mlock`, no JNI `abort`; `-O3`, symbol-stripped.
+
+## Models
+
+Downloads go to `filesDir/models`, verified SHA-256, `.part` + `Range` resume,
+split GGUF shards downloaded sequentially; HF `lfs.oid` is the content hash;
+gated repos need `hfToken`. Local GGUF can also be `adb push`ed (debug
+`run-as`) or imported; `LocalModelStore` discovers any `*.gguf`. Nothing is
+bundled; no model support is invented. Recommended quant Q4_K_M when a repo
+offers it. External app dir remains for dev/import.
 
 ## Test device baseline
 
 realme 14 Pro Lite 5G (RMX3990) · Snapdragon 7s Gen 2 (SM7435) · 8 GB
 (`MemTotal` 7,591,252 kB) · Android 16 · 4 KB pages · NEON + DotProd + fp16,
-no i8mm.
+no i8mm. One-line deviation from spec's Galaxy M35. SmolLM2-135M Q2_K used for
+smoke + soak. M5 checks passed 2026-12-11.
