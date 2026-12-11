@@ -985,13 +985,19 @@ rows/messages/telemetry in production. Original `Engine`, `FakeEngine`, standalo
 `MainActivity`, original `AppSession`, `AppViewModelFactory`, viewmodels are **not** copied
 over my app; returned overlay replaces only contract-ready viewmodels + screens.
 
+**Library loading.** **Context window for next load** offers **AutoFit** (`nCtx=null`, largest
+safe planner context) or **Custom** with a 512..32,768 slider; `LibraryViewModel.load`
+accepts `requestedCtx`, maps it to `LoadConfig.nCtx`. Custom can't exceed actual
+`autoFitCtx`; currently loaded ctx isn't resized - eject + reload. Separate **Minimum
+AutoFit** in Local Model Defaults maps `minAutoFitCtx`, not this per-load window. 
+
 **ViewModels:** `ChatViewModel`, `ExploreViewModel`, `LibraryViewModel`, `LoadedViewModel`,
 `DefaultsViewModel`, `TaskManagerViewModel`. Key mappings: `Token.text`, `Done.stats`,
 `cancelled`, `systemPrompt`, persisted `temperature/topP/topK/maxTokens`, `nCtx=null`
-AutoFit, `nThreads=null`, `guardrail`, `kvType` `q8_0/q4_0/f16`, `minAutoFitCtx`, `hfToken`,
-`prefetch`. `LoadState.Loading/Failed`, `LoadState.Loaded` actual fields, `EjectResult`,
-`GgufFile.badge=null` "Not checked", `DownloadState`, derived percent/verified. `stop()`
-keeps collecting `Done.cancelled`.
+AutoFit + per-load `requestedCtx`, `nThreads=null`, `guardrail`, `kvType` `q8_0/q4_0/f16`,
+`minAutoFitCtx`, `hfToken`, `prefetch`. `LoadState.Loading/Failed`, `LoadState.Loaded`
+actual fields, `EjectResult`, `GgufFile.badge=null` "Not checked", `DownloadState`, derived
+percent/verified. `stop()` keeps collecting `Done.cancelled`.
 
 **Gradle.** Kotlin Compose plugin **2.2.20**; `compose=true`; `android.useAndroidX=true`.
 Verified with my pins (AGP **8.13.2**, Gradle **8.14.3**, Kotlin **2.2.20**, JDK 17,
@@ -1011,7 +1017,7 @@ not required for chat. FGS `specialUse`, `FOREGROUND_SERVICE`,
    `zipalign -c -P 16 4`, `apksigner verify`, **release `SMOKE_*` = 0**, no `FakeEngine`
    release match. Signed output tested.
 2. **Real merged repo checks:** `testDebugUnitTest` + `assembleDebug` + `assembleRelease`
-   **PASS 177/177**; `zipalign` + `apksigner` **PASS**; release `SMOKE_*` = 0;
+   **PASS 178/178**; `zipalign` + `apksigner` **PASS**; release `SMOKE_*` = 0;
    `InferenceService`, `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE_SPECIAL_USE`, KOMPACTLM,
    FGS retained. Release was rebuilt after UI title change.
 3. **On-device:** existing debug app `adb install -r`, no `FATAL EXCEPTION`; rendered

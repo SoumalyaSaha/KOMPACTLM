@@ -52,14 +52,16 @@ class LibraryViewModel(private val engine: Engine, private val session: AppSessi
     }
   }
 
-  fun load(model: LocalModel) {
+  fun load(model: LocalModel, requestedCtx: Int? = null) {
     if (!busy.compareAndSet(false, true)) return
     loadingPath.value = model.path
     notice.value = null
     viewModelScope.launch {
       try {
-        when (val event = engine.loadModel(model.path, defaults.value.uiLoadConfig())
-          .firstOrNull { it !is LoadState.Loading }) {
+        when (val event = engine.loadModel(
+            model.path,
+            defaults.value.uiLoadConfig().copy(nCtx = requestedCtx),
+          ).firstOrNull { it !is LoadState.Loading }) {
           is LoadState.Loaded -> {
             val loadedModel = models.value.firstOrNull { it.path == event.path }
               ?: model.takeIf { it.path == event.path }

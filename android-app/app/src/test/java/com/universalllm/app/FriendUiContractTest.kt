@@ -88,6 +88,14 @@ class FriendUiContractTest {
     assertFalse(s.busy.value)
   }
 
+  @Test fun explicitContextWindowUsesRequestedNCtx() = uiTest {
+    val f = FakeEngine().apply { defaults.value = d; modelList = listOf(model); loadResult = load }
+    val vm = LibraryViewModel(f, AppSession())
+    runCurrent()
+    vm.load(model, requestedCtx = 4096); runCurrent()
+    assertEquals(LoadConfig(4096,null,"Strict","q4_0"), f.plan)
+  }
+
   @Test fun refusedLoadSurfacesExplanationAndRetainsDeletionSafety() = uiTest {
     val f = FakeEngine()
     val s = AppSession().apply { loaded.value = AppSession.Loaded(model,load) }

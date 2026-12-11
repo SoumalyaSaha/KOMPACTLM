@@ -20,14 +20,18 @@ import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -89,6 +93,47 @@ fun LibraryScreen(
       color = MaterialTheme.colorScheme.onSurfaceVariant,
       modifier = Modifier.padding(vertical = 8.dp)
     )
+
+    // Per-load context selection. `AutoFit` sends nCtx=null; explicit sends nCtx.
+    // This changes the *next* load; it cannot resize an already loaded model.
+    var autoFitContext by rememberSaveable { mutableStateOf(true) }
+    var contextLength by rememberSaveable { mutableStateOf(2048) }
+    SectionTitle("Context window for next load")
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      FilterChip(
+        selected = autoFitContext,
+        onClick = { autoFitContext = true },
+        label = { Text("AutoFit") },
+        enabled = !busy
+      )
+      FilterChip(
+        selected = !autoFitContext,
+        onClick = { autoFitContext = false },
+        label = { Text("Custom") },
+        enabled = !busy
+      )
+    }
+    Text(
+      if (autoFitContext) "Largest safe context chosen by planner"
+      else "%,d tokens".format(contextLength),
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    Slider(
+      value = contextLength.toFloat(),
+      onValueChange = { contextLength = it.toInt().coerceIn(512, 32_768) },
+      valueRange = 512f..32_768f,
+      steps = 127,
+      enabled = !autoFitContext && !busy,
+      modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+    )
+    Text(
+      "512 minimum · 32,768 maximum · already loaded model unchanged; eject + reload",
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      modifier = Modifier.padding(bottom = 4.dp)
+    )
+
     if (isLoading) {
       LoadingState("Loading library…")
     } else if (models.isEmpty()) {
@@ -118,7 +163,13 @@ fun LibraryScreen(
             model = model,
             isLoading = loadingPath == model.path,
             enabled = !busy,
-            onClick = { requestedPath = model.path; vm.load(model) },
+            onClick = {
+              requestedPath = model.path
+              vm.load(
+                model,
+                requestedCtx = if (autoFitContext) null else contextLength,
+              )
+            },
             onDelete = { vm.requestDelete(model) }
           )
         }
