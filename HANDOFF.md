@@ -1019,6 +1019,15 @@ not required for chat. FGS `specialUse`, `FOREGROUND_SERVICE`,
    all six screen names + shell present. Screenshot captured; image input unavailable to
    this model, so no claim of visual inspection. (Full engine offline + soak already passed
    at M5.) 
+4. **Task Manager regression (user report + reproduced):** initial `RamBar(osMb=0,
+   modelMb=0, freeMb=0)` made `total=0`, then Compose `Modifier.weight(NaN/0f)` threw
+   `IllegalArgumentException: invalid weight; must be greater than zero` on first render.
+   Same crash would occur for any individual zero segment. `RamBar` now clamps negatives,
+   omits zero-length segments, renders neutral full-width bar when total is empty/invalid,
+   otherwise renders only positive weights. On-device reproduction on **RMX3990** + fixed
+   re-test + rendered `uiautomator` checks pass. `CPU`, `RAM`, `Model`, `Flash I/O`,
+   `Process`, `Battery`, `Decode` visible; e.g. real `SM7435`, memory splits, temps,
+   process CPU, major faults. **No `FATAL EXCEPTION`.** 
 
 ### 10.3 Remaining limits
 

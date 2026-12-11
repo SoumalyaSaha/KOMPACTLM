@@ -104,11 +104,23 @@ fun StatRow(label: String, value: String) {
 /** Three-segment RAM bar: OS + apps (grey-blue), model (blue), free (dark). */
 @Composable
 fun RamBar(osMb: Long, modelMb: Long, freeMb: Long) {
-  val total = (osMb + modelMb + freeMb).toFloat()
+  val os = osMb.coerceAtLeast(0L).toFloat()
+  val model = modelMb.coerceAtLeast(0L).toFloat()
+  val free = freeMb.coerceAtLeast(0L).toFloat()
+  val total = os + model + free
+  val segments = buildList {
+    if (os > 0f) add(os to Color(0xFF5B6B8C))
+    if (model > 0f) add(model to Color(0xFF2F7CF6))
+    if (free > 0f) add(free to Color(0xFF2A2E38))
+  }
   Row(Modifier.fillMaxWidth().height(16.dp).clip(RoundedCornerShape(8.dp))) {
-    Box(Modifier.weight(osMb / total).fillMaxHeight().background(Color(0xFF5B6B8C)))
-    Box(Modifier.weight(modelMb / total).fillMaxHeight().background(Color(0xFF2F7CF6)))
-    Box(Modifier.weight(freeMb / total).fillMaxHeight().background(Color(0xFF2A2E38)))
+    if (segments.isEmpty() || !total.isFinite() || total <= 0f) {
+      Box(Modifier.fillMaxWidth().fillMaxHeight().background(Color(0xFF2A2E38)))
+    } else {
+      segments.forEach { (value, color) ->
+        Box(Modifier.weight(value / total).fillMaxHeight().background(color))
+      }
+    }
   }
 }
 
