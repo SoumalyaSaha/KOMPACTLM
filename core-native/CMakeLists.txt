@@ -40,6 +40,7 @@ set(LLAMA_CURL                 OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_IS_DEV         OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP                OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE                OFF CACHE BOOL "" FORCE)
+set(GGML_VULKAN                ON  CACHE BOOL "" FORCE)  # experimental branch; main stays CPU
 set(GGML_BACKEND_DL            OFF CACHE BOOL "" FORCE)
 
 if(ANDROID)

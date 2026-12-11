@@ -420,7 +420,7 @@ Java_com_universalllm_app_Native_loadModel(JNIEnv * env, jobject /*thiz*/,
 #endif
 
         llama_model_params modelParams = llama_model_default_params();
-        modelParams.n_gpu_layers = 0;
+        modelParams.n_gpu_layers = -1; // experimental: offload all supported layers; tune later
         modelParams.load_mode = cfg.mlock ? LLAMA_LOAD_MODE_MMAP_MLOCK : LLAMA_LOAD_MODE_MMAP;
         modelParams.check_tensors = false;
 
