@@ -22,6 +22,7 @@
 #include <vector>
 
 #if defined(__ANDROID__)
+#include <android/log.h>
 #include <malloc.h>
 #endif
 #include <fcntl.h>
@@ -81,6 +82,22 @@ double msSince(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+#if defined(__ANDROID__)
+// llama.cpp logs to stderr, which Android discards for apps. Route it to logcat instead so the
+// load log (buffer sizes, offload decisions) is available as evidence (BUILD_SPEC §6.4).
+void androidLogCallback(enum ggml_log_level level, const char * text, void * /*userData*/) {
+    int priority = ANDROID_LOG_DEFAULT;
+    switch (level) {
+        case GGML_LOG_LEVEL_ERROR: priority = ANDROID_LOG_ERROR; break;
+        case GGML_LOG_LEVEL_WARN:  priority = ANDROID_LOG_WARN;  break;
+        case GGML_LOG_LEVEL_INFO:  priority = ANDROID_LOG_INFO;  break;
+        case GGML_LOG_LEVEL_DEBUG: priority = ANDROID_LOG_DEBUG; break;
+        default:                   priority = ANDROID_LOG_VERBOSE; break;
+    }
+    __android_log_write(priority, "ULLM-native", text);
+}
+#endif
+
 bool cancelled(JNIEnv * env) {
     return g.cancel.load(std::memory_order_relaxed) || env->ExceptionCheck();
 }
@@ -124,6 +141,7 @@ struct LoadConfig {
     int nThreads = 4;
     int nThreadsBatch = 4;
     bool mlock = false;
+    bool verbose = false; // route llama.cpp's log to logcat (evidence, not the default)
     ggml_type kvType = GGML_TYPE_Q8_0;
 };
 
@@ -140,6 +158,7 @@ bool parseLoadConfig(const std::string & text, LoadConfig & cfg, std::string & e
     if (const ullm::Json * v = root.get("nThreads")) cfg.nThreads = v->integer(cfg.nThreads);
     if (const ullm::Json * v = root.get("nThreadsBatch")) cfg.nThreadsBatch = v->integer(cfg.nThreadsBatch);
     if (const ullm::Json * v = root.get("mlock")) cfg.mlock = v->booleanOr(false);
+    if (const ullm::Json * v = root.get("verbose")) cfg.verbose = v->booleanOr(false);
     if (const ullm::Json * v = root.get("kvType")) cfg.kvType = kvTypeFromString(v->str("q8_0"));
 
     cfg.nCtx = std::max(256, std::min(cfg.nCtx, 131072));
@@ -394,6 +413,11 @@ Java_com_universalllm_app_Native_loadModel(JNIEnv * env, jobject /*thiz*/,
             llama_backend_init();
             g.backendReady = true;
         }
+
+#if defined(__ANDROID__)
+        // Global in llama.cpp; set before the load so the buffer-size lines are captured.
+        llama_log_set(cfg.verbose ? androidLogCallback : nullptr, nullptr);
+#endif
 
         llama_model_params modelParams = llama_model_default_params();
         modelParams.n_gpu_layers = 0;
@@ -721,5 +745,173 @@ Java_com_universalllm_app_Native_dropFileCache(JNIEnv * env, jobject /*thiz*/, j
         return ok ? JNI_TRUE : JNI_FALSE;
     } catch (...) {
         return JNI_FALSE;
+    }
+}
+
+// RAM bandwidth: `memcpy` over a 256 MB buffer, best of N rounds (BUILD_SPEC §6.3).
+//
+// This is native, not Kotlin, on purpose: a 256 MB ByteArray pair does not fit ART's 384 MB
+// heap on this device, and the failure would be an OutOfMemoryError instead of a measurement.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_universalllm_app_Native_benchRamBandwidth(JNIEnv * env, jobject /*thiz*/,
+                                                   jint bytes, jint rounds) {
+    try {
+        int size = bytes;
+        if (size < (1 << 20)) size = 1 << 20;
+        if (size > (512 << 20)) size = 512 << 20;
+
+        int count = rounds;
+        if (count < 1) count = 1;
+        if (count > 10) count = 10;
+
+        auto * source = static_cast<char *>(::malloc(static_cast<size_t>(size)));
+        auto * destination = static_cast<char *>(::malloc(static_cast<size_t>(size)));
+        if (source == nullptr || destination == nullptr) {
+            ::free(source);
+            ::free(destination);
+            return toJava(env, errorJson("cannot allocate RAM benchmark buffers"));
+        }
+        std::memset(source, 1, static_cast<size_t>(size));
+        std::memset(destination, 0, static_cast<size_t>(size));
+
+        double best = 0.0;
+        for (int i = 0; i < count; ++i) {
+            const Clock::time_point start = Clock::now();
+            std::memcpy(destination, source, static_cast<size_t>(size));
+            const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
+            if (seconds > 0.0) {
+                // Counted twice: the copy reads and writes.
+                const double mbps = (static_cast<double>(size) * 2.0 / seconds) / 1e6;
+                if (mbps > best) best = mbps;
+            }
+        }
+
+        ::free(source);
+        ::free(destination);
+
+        std::string json = "{\"v\":1,\"ok\":true";
+        json += ",\"mbps\":" + ullm::jsonNumber(best);
+        json += ",\"bytes\":" + std::to_string(size);
+        json += ",\"rounds\":" + std::to_string(count);
+        json += "}";
+        return toJava(env, json);
+    } catch (...) {
+        return toJava(env, errorJson("benchRamBandwidth failed"));
+    }
+}
+
+// Sequential and random read throughput of a real file (BUILD_SPEC §6.3 "flash bandwidth").
+// Tries O_DIRECT first; if the filesystem refuses it (some FUSE paths do), falls back to a
+// buffered read after POSIX_FADV_DONTNEED so the numbers are not measuring page cache.
+// Returns {"v":1,"ok":true,"direct":bool,"seqMBps":..,"randMBps":..,"bytesRead":..}.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_universalllm_app_Native_benchFileRead(JNIEnv * env, jobject /*thiz*/,
+                                               jstring path, jlong totalBytes,
+                                               jint blockSize, jint randomPercent) {
+    try {
+        const std::string file = toStd(env, path);
+        if (file.empty()) return toJava(env, errorJson("benchmark path is empty"));
+
+        jlong want = totalBytes;
+        if (want < (1LL << 20)) want = 1LL << 20;
+        if (want > (512LL << 20)) want = 512LL << 20;
+
+        int block = blockSize;
+        if (block < 4096) block = 4096;
+        if (block > (4 << 20)) block = 4 << 20;
+        block -= block % 4096;
+        if (block <= 0) block = 4096;
+
+        int randomised = randomPercent;
+        if (randomised < 0) randomised = 0;
+        if (randomised > 100) randomised = 100;
+
+        int fd = ::open(file.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+        bool direct = fd >= 0;
+        if (fd < 0) fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return toJava(env, errorJson("cannot open " + file));
+
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+            ::close(fd);
+            return toJava(env, errorJson("cannot stat " + file));
+        }
+
+        const jlong fileSize = static_cast<jlong>(st.st_size);
+        const jlong usable = std::min<jlong>(want, fileSize - (fileSize % block));
+        if (usable < block) {
+            ::close(fd);
+            return toJava(env, errorJson("file too small to benchmark"));
+        }
+
+        // Aligned buffer for O_DIRECT; aligned attributes are not available pre-C++17 here.
+        void * raw = nullptr;
+        if (::posix_memalign(&raw, static_cast<size_t>(block), static_cast<size_t>(block)) != 0 || raw == nullptr) {
+            ::close(fd);
+            return toJava(env, errorJson("cannot allocate benchmark buffer"));
+        }
+        auto * buffer = static_cast<char *>(raw);
+
+        // ---- sequential (best of two, cache evicted before each) ----
+        // Two passes because the first can overlap with writeback of a freshly generated
+        // scratch file; the eviction keeps neither pass reading from page cache.
+        jlong readSeq = 0;
+        double seqSec = 0.0;
+        for (int pass = 0; pass < 2; ++pass) {
+            ::posix_fadvise(fd, 0, static_cast<off_t>(usable), POSIX_FADV_DONTNEED);
+            ::lseek(fd, 0, SEEK_SET);
+            jlong thisPass = 0;
+            const Clock::time_point seqStart = Clock::now();
+            while (thisPass + block <= usable) {
+                const ssize_t n = ::read(fd, buffer, static_cast<size_t>(block));
+                if (n <= 0) break;
+                thisPass += n;
+            }
+            const double seconds = std::chrono::duration<double>(Clock::now() - seqStart).count();
+            if (thisPass > 0 && (readSeq == 0 || (seconds > 0.0 && seconds < seqSec))) {
+                readSeq = thisPass;
+                seqSec = seconds;
+            }
+        }
+
+        // ---- random (same number of bytes, random block order) ----
+        // Equal read volume is what makes this comparable to the sequential figure: reading only
+        // a fraction of the range made "random" look faster than sequential on the test phone.
+        ::posix_fadvise(fd, 0, static_cast<off_t>(usable), POSIX_FADV_DONTNEED);
+        const jlong blocks = usable / block;
+        const jlong targetBlocks = std::max<jlong>(1, blocks * randomised / 100);
+        jlong readRand = 0;
+        const Clock::time_point randStart = Clock::now();
+        {
+            uint64_t state = 0x9E3779B97F4A7C15ull;
+            for (jlong i = 0; i < targetBlocks; ++i) {
+                state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                const jlong b = static_cast<jlong>(state % static_cast<uint64_t>(blocks));
+                const ssize_t n = ::pread(fd, buffer, static_cast<size_t>(block),
+                                          static_cast<off_t>(b * block));
+                if (n <= 0) break;
+                readRand += n;
+            }
+        }
+        const double randSec = std::chrono::duration<double>(Clock::now() - randStart).count();
+
+        ::free(raw);
+        ::close(fd);
+
+        const double seqMBps = seqSec > 0.0 ? (static_cast<double>(readSeq) / seqSec) / 1e6 : 0.0;
+        const double randMBps = randSec > 0.0 ? (static_cast<double>(readRand) / randSec) / 1e6 : 0.0;
+
+        std::string json = "{\"v\":1,\"ok\":true";
+        json += ",\"direct\":";
+        json += direct ? "true" : "false";
+        json += ",\"seqMBps\":" + ullm::jsonNumber(seqMBps);
+        json += ",\"randMBps\":" + ullm::jsonNumber(randMBps);
+        json += ",\"bytesRead\":" + std::to_string(readSeq);
+        json += ",\"randomBytesRead\":" + std::to_string(readRand);
+        json += ",\"blockSize\":" + std::to_string(block);
+        json += "}";
+        return toJava(env, json);
+    } catch (...) {
+        return toJava(env, errorJson("benchFileRead failed"));
     }
 }

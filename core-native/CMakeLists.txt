@@ -56,6 +56,12 @@ add_library(universal_llm SHARED jni/universal_llm.cpp)
 
 target_link_libraries(universal_llm PRIVATE llama)
 
+# liblog: llama.cpp's own logging goes to stderr, which Android discards for apps. It is
+# routed to logcat from the JNI layer so the load log is available as evidence (§6.4).
+if(ANDROID)
+    target_link_libraries(universal_llm PRIVATE log)
+endif()
+
 # 16 KB page-size compatibility (BUILD_SPEC §4). NDK r29 aligns by default;
 # set it explicitly so the requirement is visible in the build and survives a
 # toolchain change.

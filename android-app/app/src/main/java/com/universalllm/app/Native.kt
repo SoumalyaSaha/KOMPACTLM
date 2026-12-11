@@ -44,6 +44,27 @@ object Native {
      * kernel can hold hundreds of MB of a model nobody is using. Returns false if it could not.
      */
     external fun dropFileCache(path: String): Boolean
+
+    /**
+     * Sequential and random read throughput of [path] (BUILD_SPEC §6.3). Reads up to
+     * [totalBytes] in [blockSize] blocks sequentially, then reads [randomPercent] percent of
+     * that block count again in random order (100 = the same volume, for a fair comparison).
+     * Uses `O_DIRECT` when the filesystem allows it and reports which path was taken.
+     *
+     * Returns {"v":1,"ok":true,"direct":bool,"seqMBps":…,"randMBps":…,…}.
+     */
+    external fun benchFileRead(
+        path: String,
+        totalBytes: Long,
+        blockSize: Int,
+        randomPercent: Int,
+    ): String
+
+    /**
+     * RAM bandwidth: `memcpy` of [bytes] bytes, best of [rounds]. Native because a 256 MB
+     * array pair does not fit the app's ART heap. Returns {"v":1,"ok":true,"mbps":…}.
+     */
+    external fun benchRamBandwidth(bytes: Int, rounds: Int): String
 }
 
 /**

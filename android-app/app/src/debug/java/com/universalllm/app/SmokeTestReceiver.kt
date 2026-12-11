@@ -5,7 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
 import android.util.Log
-import com.universalllm.app.engine.CpuTopology
+import com.universalllm.app.engine.profiler.CpuInfo
+import com.universalllm.app.engine.profiler.Profiler
 import com.universalllm.app.engine.NativeEngine
 import com.universalllm.app.engine.gguf.Classifier
 import com.universalllm.app.engine.gguf.GgufInspector
@@ -38,6 +39,25 @@ class SmokeTestReceiver : BroadcastReceiver() {
             // Lock-free flag flip; safe while a generation is running on another thread.
             NativeEngine.cancel()
             Log.i(TAG, "CANCEL requested")
+            return
+        }
+        if (action == ACTION_SMOKE_PROFILE) {
+            val modelsDir = context.getExternalFilesDir("models")?.absolutePath
+                ?: context.filesDir.absolutePath
+            Thread({
+                try {
+                    val cache = File(context.cacheDir, "profile-bench.json")
+                    val started = SystemClock.elapsedRealtime()
+                    val profile = Profiler.profile(modelsDir, cache, force = true)
+                    Log.i(
+                        TAG,
+                        "PROFILE ${profile.toJson()}",
+                    )
+                    Log.i(TAG, "PROFILE done in ${SystemClock.elapsedRealtime() - started} ms")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "PROFILE failed: ${t.javaClass.simpleName}: ${t.message}", t)
+                }
+            }, "ullm-profile").start()
             return
         }
         if (action != ACTION_SMOKE && action != ACTION_SMOKE_CYCLE &&
@@ -118,8 +138,8 @@ class SmokeTestReceiver : BroadcastReceiver() {
                 "chatTemplate=${info.hasChatTemplate}",
         )
 
-        val threads = CpuTopology.performanceCoreCount(cap = 4)
-        Log.i(TAG, "threads=$threads online=${CpuTopology.onlineCores()} ${memLine()}")
+        val threads = CpuInfo.read(cap = 4).performanceCores
+        Log.i(TAG, "threads=$threads cores=${CpuInfo.read(cap = 4)} ${memLine()}")
 
         val load = NativeEngine.load(
             model.absolutePath,
@@ -156,7 +176,7 @@ class SmokeTestReceiver : BroadcastReceiver() {
 
     private fun runCycle(context: Context, path: String, cycles: Int) {
         val model = resolveModel(context, path)
-        val threads = CpuTopology.performanceCoreCount(cap = 4)
+        val threads = CpuInfo.read(cap = 4).performanceCores
         Log.i(TAG, "CYCLE start model=${model.absolutePath} cycles=$cycles threads=$threads ${memLine()}")
         var firstAfterEject = -1L
         var maxAfterLoad = 0L
@@ -194,7 +214,7 @@ class SmokeTestReceiver : BroadcastReceiver() {
 
     private fun runSustain(context: Context, path: String, seconds: Int) {
         val model = resolveModel(context, path)
-        val threads = CpuTopology.performanceCoreCount(cap = 4)
+        val threads = CpuInfo.read(cap = 4).performanceCores
         Log.i(TAG, "SUSTAIN start model=${model.absolutePath} seconds=$seconds threads=$threads ${memLine()}")
 
         val load = NativeEngine.load(
@@ -239,7 +259,7 @@ class SmokeTestReceiver : BroadcastReceiver() {
      */
     private fun runLoadTiming(context: Context, path: String, runs: Int) {
         val model = resolveModel(context, path)
-        val threads = CpuTopology.performanceCoreCount(cap = 4)
+        val threads = CpuInfo.read(cap = 4).performanceCores
         Log.i(TAG, "LOAD start model=${model.absolutePath} runs=$runs threads=$threads " +
             "length=${model.length()} ${memLine()}")
 
@@ -311,5 +331,6 @@ class SmokeTestReceiver : BroadcastReceiver() {
         const val ACTION_SMOKE_SUSTAIN = "com.universalllm.app.SMOKE_SUSTAIN"
         const val ACTION_SMOKE_LOAD = "com.universalllm.app.SMOKE_LOAD"
         const val ACTION_SMOKE_CANCEL = "com.universalllm.app.SMOKE_CANCEL"
+        const val ACTION_SMOKE_PROFILE = "com.universalllm.app.SMOKE_PROFILE"
     }
 }
