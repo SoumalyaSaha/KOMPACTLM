@@ -485,6 +485,25 @@ Java_com_universalllm_app_Native_loadModel(JNIEnv * env, jobject /*thiz*/,
     }
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_universalllm_app_Native_countPromptTokens(JNIEnv * env, jobject /*thiz*/, jstring messagesJson) {
+    try {
+        std::vector<Message> messages;
+        GenConfig cfg;
+        std::string error;
+        if (!parseGenerateRequest(toStd(env, messagesJson), "", messages, cfg, error)) return -1;
+
+        std::lock_guard<std::mutex> lock(g.mu);
+        if (g.ctx == nullptr || g.model == nullptr) return -1;
+        const llama_vocab * vocab = llama_model_get_vocab(g.model);
+        std::string prompt;
+        bool fallback = false;
+        if (!applyChatTemplate(g.model, messages, prompt, fallback, error)) return -1;
+        std::vector<llama_token> tokens;
+        if (!tokenizeText(vocab, prompt, true, tokens, error)) return -1;
+        return static_cast<jint>(std::min(tokens.size(), static_cast<size_t>(INT32_MAX)));
+    } catch (...) { return -1; }
+}
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
                                           jstring messagesJson, jstring paramsJson, jobject sink) {

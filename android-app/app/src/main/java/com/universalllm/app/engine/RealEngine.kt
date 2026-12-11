@@ -173,6 +173,7 @@ class RealEngine(
             )
             LoadedModel.path = path
             LoadedModel.bytes = file.length()
+            LoadedModel.ctx = loaded.ctx
             tokensGenerated = 0L
             store.recordUse(path)
             InferenceService.start(appContext)
@@ -211,9 +212,13 @@ class RealEngine(
                 trySend(TokenEvent.Error("At least one user message is required"))
                 return@channelFlow
             }
-            val nativeMessages = messages.map { NativeEngine.Message(it.role, it.content) }
+            val originalMessages = messages.map { NativeEngine.Message(it.role, it.content) }
+            val nCtx = LoadedModel.ctx.takeIf { it > 1 } ?: 4096
+            val outputReserve = params.maxTokens
+                .coerceIn(1, 32_768)
+                .coerceAtMost((nCtx - 1).coerceAtLeast(1))
             val nativeParams = NativeEngine.Params(
-                maxTokens = params.maxTokens.coerceIn(1, 32_768),
+                maxTokens = outputReserve,
                 temperature = params.temperature.coerceIn(0.0f, 2.0f),
                 topK = params.topK.coerceIn(1, 200),
                 topP = params.topP.coerceIn(0.01f, 1.0f),
@@ -221,7 +226,50 @@ class RealEngine(
                 repeatPenalty = params.repeatPenalty.coerceIn(0.5f, 2.0f),
                 seed = params.seed,
             )
+
+            val compressionCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+            val summarizeContext: suspend (String, Int) -> String = { content, maxTokens ->
+                try {
+                    val summary = StringBuilder()
+                    val stats = NativeEngine.generate(
+                        listOf(
+                            NativeEngine.Message("system", CONTEXT_SUMMARY_SYSTEM_PROMPT),
+                            NativeEngine.Message("user", content),
+                        ),
+                        NativeEngine.Params(
+                            maxTokens = maxTokens.coerceIn(1, (nCtx - 1).coerceAtLeast(1)),
+                            temperature = 0.0f,
+                            topK = 1,
+                            topP = 1.0f,
+                            minP = 0.0f,
+                            repeatPenalty = 1.0f,
+                            seed = 1,
+                        ),
+                    ) { piece -> summary.append(piece) }
+                    if (stats.cancelled) { compressionCancelled.set(true); "" } else summary.toString()
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Throwable) { "" } // Native trim-to-fit remains the backstop.
+            }
+            val compressor = ContextCompressor(
+                nCtx = nCtx,
+                countTokens = { value ->
+                    NativeEngine.countPromptTokens(value).also { count ->
+                        check(count >= 0) { "Could not count context tokens" }
+                    }
+                },
+                summarize = summarizeContext,
+            )
+
             try {
+                // Model-independent automatic compaction happens before native llama.cpp receives
+                // anything. Native trimToFit is still a backstop; it alone would drop old turns.
+                val nativeMessages = withContext(Dispatchers.Default) {
+                    compressor.compress(originalMessages, outputReserve)
+                }
+                if (compressionCancelled.get()) {
+                    trySend(cancelledDone())
+                    return@channelFlow
+                }
                 val tokensBefore = tokensGenerated
                 var pieces = 0L
                 val stats = withContext(Dispatchers.Default) {
@@ -441,11 +489,27 @@ class RealEngine(
         }
     }
 
+    private fun cancelledDone(): TokenEvent.Done = TokenEvent.Done(
+        GenerationStats(
+            promptTokens = 0,
+            generatedTokens = 0,
+            prefillMs = 0.0,
+            decodeMs = 0.0,
+            tokPerSec = 0.0,
+            cancelled = true,
+        ),
+    )
+
     private companion object {
         const val MODELS_DIR = "models"
         const val PREFS = "ullm-engine"
         const val KEY_DEFAULTS = "defaults"
         const val LOAD_UBATCH = 256
+        val CONTEXT_SUMMARY_SYSTEM_PROMPT = """
+You are a context compressor. Summarize earlier conversation or document chunks for a model that must answer the user's latest request.
+Preserve facts, names, numbers, constraints, user preferences, decisions, corrections, unresolved tasks, and relevant tool/results details.
+Drop repetition and filler. Do not answer the latest request; output only a faithful concise summary. Mark uncertainty instead of inventing.
+""".trimIndent()
         val MIB = 1024L * 1024L
     }
 }

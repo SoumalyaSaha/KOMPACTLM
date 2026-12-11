@@ -1,7 +1,7 @@
 # SCHEMAS.md — JNI payload schemas
 
 All payloads carry `"v": 1`. In Route B only `version`, `loadModel`, `generate`,
-`cancel`, `eject` and `dropFileCache` cross JNI (BUILD_SPEC §7);
+`cancel`, `eject`, `dropFileCache`, `countPromptTokens` cross JNI (BUILD_SPEC §7);
 `parseGgufPrefix`, `inspectLocal`, `profileDevice`, `plan` and `telemetry` are
 Kotlin and are documented with the Kotlin code.
 
@@ -85,7 +85,17 @@ request (e.g. rounded or capped by the model).
 
 ---
 
-## `generate(messagesJson: String, paramsJson: String, sink: NativeTokenSink): String` — implemented (M2)
+## `countPromptTokens(messagesJson: String): Int` - implemented (context compression)
+
+Applies the model's chat template to `[{"role":"...","content":"..."}, ...]`, tokenizes the
+rendered prompt, returns total token count. Same `messagesJson` shape as `generate`. Returns
+**-1** on malformed input, no model loaded, template/tokenizer failure or native exception.
+**No output is generated.** No output-token reservation included; callers reserve
+`maxTokens`. `RealEngine` checks `count + outputReserve`; no JNI throw / abort. 
+
+---
+
+## `generate(messagesJson: String, paramsJson: String, sink: NativeTokenSink): String` - implemented (M2)
 
 One chat completion, blocking. Serialised with `loadModel`/`eject` by the same
 mutex. Must be called off the main thread.

@@ -26,11 +26,11 @@ object Native {
      */
     external fun loadModel(path: String, configJson: String): String
 
-    /**
-     * Runs one chat completion. Token bytes are delivered to [sink] on this (blocking) thread.
-     * Returns a stats JSON object; see SCHEMAS.md.
-     */
+    /** Runs one chat completion. Token bytes are delivered to [sink] on this (blocking) thread. */
     external fun generate(messagesJson: String, paramsJson: String, sink: NativeTokenSink): String
+
+    /** Counts chat-template + content tokens for [messages]; -1 on failure. */
+    external fun countPromptTokens(messagesJson: String): Int
 
     /** Sets the cancel flag. Safe to call from any thread while generate() is running. */
     external fun cancel()

@@ -99,9 +99,17 @@ object NativeEngine {
         )
     }
 
-    /**
-     * Blocking chat completion. [onToken] is invoked on the calling thread with valid UTF-8.
-     */
+    /** Chat-template + content token count, or -1 when counting fails. */
+    fun countPromptTokens(messages: List<Message>): Int {
+        if (messages.isEmpty()) return 0
+        val messagesJson = Json.obj(
+            "v" to 1,
+            "messages" to messages.map { mapOf("role" to it.role, "content" to it.content) },
+        )
+        return Native.countPromptTokens(messagesJson)
+    }
+
+    /** Blocking chat completion. [onToken] is invoked on the calling thread with valid UTF-8. */
     fun generate(
         messages: List<Message>,
         params: Params = Params(),

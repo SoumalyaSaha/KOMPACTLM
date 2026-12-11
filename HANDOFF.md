@@ -1019,7 +1019,7 @@ not required for chat. FGS `specialUse`, `FOREGROUND_SERVICE`,
    `zipalign -c -P 16 4`, `apksigner verify`, **release `SMOKE_*` = 0**, no `FakeEngine`
    release match. Signed output tested.
 2. **Real merged repo checks:** `testDebugUnitTest` + `assembleDebug` + `assembleRelease`
-   **PASS 179/179**; `zipalign` + `apksigner` **PASS**; release `SMOKE_*` = 0;
+   **PASS 183/183**; `zipalign` + `apksigner` **PASS**; release `SMOKE_*` = 0;
    `InferenceService`, `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE_SPECIAL_USE`, KOMPACTLM,
    FGS retained. Release was rebuilt after UI title change.
 3. **On-device:** existing debug app `adb install -r`, no `FATAL EXCEPTION`; rendered
@@ -1232,3 +1232,75 @@ verified.)*
 returned `universal-llm-ui-engine-handoff.zip`; corrected. Earlier claimed KV mismatch was
 corrected after reading returned `DefaultsScreen`, which uses `q8_0/q4_0/f16`. No accidental
 placeholders. Temporary `SMOKE_INSPECT` was reverted. 
+
+---
+
+## 13. Automatic model-independent context compression
+
+**Branch + merge:** `feature/auto-context-compression`; source `ContextCompressor.kt`;
+native `Native.countPromptTokens`, JNI `countPromptTokens`, `NativeEngine.countPromptTokens`.
+No `Engine` contract change; no extra model; no new per-model template.
+
+### 13.1 Trigger + exact algorithm
+
+Called automatically inside `RealEngine.generate`, before **`NativeEngine.generate`**, using
+actual `LoadedModel.ctx`, model chat template + tokenizer, `outputReserve` (`maxTokens`, capped
+to leave at least one prompt token; explicit `maxTokens` may be reduced if requested output
+alone exceeds ctx-1). Trigger when `countPromptTokens(messages) + outputReserve > nCtx`, not a
+guess. `nCtx` can still only be AutoFit or explicit `nCtx <= planner.autoFitCtx`. 
+
+1. Return verbatim if `count + reserve <= nCtx`.
+2. Keep all leading/current **system** messages verbatim if possible; keep latest current
+   request verbatim if possible; keep **4 most recent prior non-system turns**; identify older
+   history.
+3. Replace older history with **lossy hierarchical summary**. Summarizer uses currently loaded
+   LLM, `temperature=0`, `topK=1`, `topP=1`, `minP=0`, `repeatPenalty=1`, `maxTokens` chosen;
+   no output tokens are forwarded. Summary instructions preserve facts, names, numbers,
+   constraints, preferences, decisions, corrections, unresolved tasks, tool results; drop
+   filler; no invention. 
+4. `summarizeConversation` serializes roles + content. If serialized history doesn't fit one
+   summarizer call, `splitTextIntoChunks` uses actual token counting + binary-search token-
+   budgeted chunks, recursive **map-reduce**; per-chunk + combine summaries. 
+5. If current content itself is oversized, `summarizeLongText` chunks + recursively summarizes
+   it, preserving current `role` + replacing content with lossy summary. 
+6. Check `fits` after each candidate. If summary still can't fit, `hardCompressCurrent` /
+   `hardCompressSystem`; deterministic head+tail truncation marked `[compressed]`. Final backstop
+   may lose arbitrary details. Native `trimToFit` remains last-resort backstop that would
+   otherwise drop old turns; my pre-compression tries not to rely on it. 
+7. If `NativeEngine.countPromptTokens` returns -1, generation returns `TokenEvent.Error`, not
+   native overflow. If any summary attempt fails, use fallback; cancellation returns exactly
+   `TokenEvent.Done(cancelled=true)`; no fake answer. 
+
+### 13.2 What it does **not** do
+
+- **No bigger `nCtx`.** Slider max **32,768**, app `MAX_CTX_CAP`, model `ctxTrain`, planner
+  `autoFitCtx`, guardrail, `kvPerToken`, `kvBytes`, `minWorking`, KV type, RAM + flash + disk
+  unchanged. **No context eviction inside an active KV cache; no RoPE rescaling; no Flash
+  Attention; no KV quantization; no streaming chunked inference.** 
+- **No perfect long context.** Summarization + recursive reduction is **lossy**. It can prevent
+  overflow, but cannot preserve arbitrary details / answer "recall everything verbatim" / recall
+  content discarded by earlier `trimToFit`. Retrieval / notes / RAG / external document tools
+  would be separate. 
+- **No bypass of phone hangs.** Qwen2.5-7B can hang / OOM / kill app because model weights +
+  KV + app + OS exceed RAM, `nCtx` too high, `nBatch`, `nThreads`, `kvType`, CPU saturation +
+  thermal + `minWorking`, or **incomplete / incompatible GGUF shards / unsupported quantization
+  + architecture**; `.part`, not complete model, can't load. Planner `TooLarge`, `canLoad=false`
+  or `minAutoFitCtx` refusal can't be bypassed; reduce `nCtx`, choose smaller quant / model,
+  `q4_0`, eject + reload, relieve memory, free disk, don't run alongside image gen / apps. 
+- **Qwen2.5-7B not reproduced in my checks.** His phone has incomplete
+  `qwen2.5-coder-7b-instruct-q4_0-00001-of-00002.gguf.part` + insufficient free space; no
+  complete supported 7B + memory safety. We verified logic + tests, not 7B speed or hang fix. 
+- **CPU main + Vulkan separate.** `main` remains CPU. `experiment/vulkan-gpu` only offers
+  untested GPU acceleration. Context compression doesn't require GPU. 
+
+### 13.3 Tests + separate branches
+
+`ContextCompressorTest` +4. **183 / 183**; `assembleDebug`, `assembleRelease`, `testDebugUnitTest`;
+release `zipalign`, `apksigner`, `SMOKE_*=0`. Actual JNI C++ + Kotlin compiled. We did **not**
+run 7B + measure speed; pure unit tests use injected `countTokens` + `summarize`, not a real
+summarization-quality benchmark. 
+
+```text
+main                       feature/auto-context-compression merged; CPU intact
+experiment/vulkan-gpu      pushed; GGML_VULKAN=ON + n_gpu_layers=-1; UNTESTED; no merge
+```

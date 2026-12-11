@@ -17,8 +17,12 @@ internal object LoadedModel {
     @Volatile
     var bytes: Long = 0L
 
+    @Volatile
+    var ctx: Int = 0
+
     fun clear() {
         path = null
         bytes = 0L
+        ctx = 0
     }
 }
