@@ -1028,8 +1028,9 @@ not required for chat. FGS `specialUse`, `FOREGROUND_SERVICE`,
   own-action tracking + conservative recovery only. Don't read my `LoadedModel` internal
   from UI. 
 - Failed `LoadState` doesn't say whether previous model survived; `markUnknown` is
-  conservative. Friend checks `"No model is loaded"`; my actual in-flight native error can
-  be `"generate failed: no model loaded"`. Canonicalize in `RealEngine` or match both. 
+  conservative. `ChatViewModel` matches both my canonical `"No model is loaded"` and
+  actual in-flight native `"generate failed: no model loaded"`; loaded-state `Flow` above
+  is still recommended for immediate out-of-band sync. 
 - `CUSTOM` guardrail + `customMaxModelGb` removed from UI; not in my contract. `prefetch`
   persisted + sanitized but not acted on. `minP`, `repeatPenalty`, `seed` use my defaults;
   `maxTokens` uses persisted `ModelDefaults`; additive contract extensions require agreement. 

@@ -86,7 +86,8 @@ class ChatViewModel(private val engine: Engine, private val session: AppSession)
   }
 
   private fun reportError(text: String, error: String) {
-    if (error.equals("No model is loaded", ignoreCase = true)) session.clearLoaded()
+    if (error.equals("No model is loaded", ignoreCase = true) ||
+        error.contains("no model loaded", ignoreCase = true)) session.clearLoaded()
     status.value = error
     session.lastRequest.value = AppSession.RequestRecord(text, "Failed", 0)
   }
