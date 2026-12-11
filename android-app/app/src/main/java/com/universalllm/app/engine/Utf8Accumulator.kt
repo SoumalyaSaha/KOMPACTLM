@@ -34,6 +34,18 @@ class Utf8Accumulator {
         pending = EMPTY
     }
 
+    /**
+     * Releases buffered bytes at end-of-stream. A truncated character is decoded with the
+     * standard replacement character instead of being silently lost — a cancelled generation
+     * can end mid-character, and the UI should still show what arrived.
+     */
+    fun flush(): String {
+        if (pending.isEmpty()) return ""
+        val text = String(pending, Charsets.UTF_8)
+        pending = EMPTY
+        return text
+    }
+
     private fun completePrefixLength(bytes: ByteArray): Int {
         var i = 0
         while (i < bytes.size) {

@@ -15,6 +15,7 @@
 | Control 0.5B Q4_K_M | **34.0 tok/s** decode, 795 MiB peak RSS |
 | 7B negative control (`-lm none`) | **Killed during load** — MemAvailable collapsed to 163 MB |
 | **M1 build chain** | **DONE** — APK installs and logs `llama 1.1.1`, NEON+DOTPROD+FP16, 16 KB-aligned `.so`, `-O3` |
+| **M2 engine** | **DONE** — GGUF parser/classifier (29 host tests), JNI `loadModel`/`generate`/`cancel`/`eject`, 26 tok/s on 0.5B, eject 73–81 ms, 10× load/eject flat at 184.9 MB RSS |
 | Test device | realme 14 Pro Lite 5G (RMX3990), Snapdragon 7s Gen 2, Android 16 |
 | Toolchain | SDK 36 / build-tools 36.0.0 / NDK 29.0.14206865 / CMake 3.22.1 / AGP 8.13.2 / Gradle 8.14.3 / Kotlin 2.2.20 / JDK 17 |
 
@@ -201,16 +202,18 @@ Still to pin in M1: AGP, Gradle, Kotlin, llama.cpp commit.
 
 1. **Repack A/B not done** (`-nr` vs default): affects anon overhead by an unknown amount.
    Do it in M3, not now.
-2. **`llama-cli` silence** in the Termux package is unexplained; harmless for S0, but if the M1
-   build shows the same behaviour it means something real (log sink / buffering) and must be
-   understood before shipping logging. *(M1 app logging is fine — this quirk does not reproduce.)*
-3. **No sustained/thermal run yet.** M2's acceptance requires sustained (not burst) tok/s after
-   1–2 min. The 0.5B number above is a burst figure.
-4. **Storage-location benchmark (three-way)** is an M2 acceptance item, not done.
-5. **`/proc/self/io` readability inside the *app*** is still unverified (M3). It read fine from
-   Termux today, which is a good sign but not the same uid/SELinux domain.
-6. **In-app tok/s is not measurable yet** — M1 exposes only `version()`; generation arrives in M2.
-   S0's device numbers are the baseline until then.
+2. ~~`llama-cli` silence~~ — does not reproduce in the app; logging is fine.
+3. ~~No sustained/thermal run~~ — done in §5.6: 19.5 tok/s mean over 2.5 min, windows 14.7–24.1.
+4. ~~Storage-location benchmark~~ — done in §5.5: internal and external app dir are equal
+   (~1.0–1.2 s cold); no microSD on this phone, shared storage blocked by scoped storage.
+5. ~~`/proc/self/io` readability inside the app~~ — verified: the app logs `read_bytes` and
+   `rchar` (§5.3), so the profiler can use it in M3.
+6. ~~In-app tok/s not measurable~~ — measured: 36 tok/s burst (15-token prompt) and 19.5 tok/s
+   sustained (§5.6).
+7. **Long benchmark runs get frozen by the OS** if the app is background/cached — see §5.9.
+   This is a test-harness constraint, not a product bug, but it will also affect any future
+   service-only work, so `InferenceService` must be a real foreground service with a
+   notification (already required by §7).
 
 ---
 
@@ -295,16 +298,176 @@ The 2 m 35 s figure is the honest "first clean native wall time"; the 49.5 s one
 
 ---
 
-## 5. Next: M2 (GGUF inspector, engine, eject)
+## 5. M2 — GGUF inspector + engine + eject (DONE)
 
-Per §12 M2:
+### 5.1 What exists now
 
-1. Implement §6.1 (incremental GGUF parser) + §6.2 (classifier) in Kotlin with host tests on
-   truncated/split/array-valued fixtures; `inspectLocal`.
-2. Implement §6.5: `loadModel`, chat with the embedded template (ChatML fallback), KV-prefix
-   reuse, context-shift, sampler chain, streaming via `TokenSink` with UTF-8 buffering,
-   atomic cancel, idempotent eject **plus allocator purge**.
-3. Debug-only `SmokeTestReceiver` (§10) so the whole path runs without UI.
-4. Acceptance: parser `NeedMore` progression and tensor-size sum; SMOKE generates on the phone;
-   load→eject ×10 with no RSS growth and measured eject time; three-way storage benchmark;
-   sustained tok/s.
+| Layer | File | Notes |
+|---|---|---|
+| GGUF parser | `android-app/.../engine/gguf/GgufParser.kt` | incremental `parsePrefix(bytes, fileSize) → Ok / NeedMore(atLeast) / Error` |
+| GGUF types | `.../engine/gguf/GgufTypes.kt` | `GgufInfo`, `GgufTensor`, `ParseResult` |
+| Classifier | `.../engine/gguf/Classifier.kt` | `ModelClass` (Dense/MoE/Hybrid), `TensorClass`, bytes-by-class |
+| `inspectLocal` | `.../engine/gguf/GgufInspector.kt` | header growth loop capped at 64 MiB, shard detection, JSON producer |
+| JNI | `core-native/jni/universal_llm.cpp` | `loadModel`, `generate`, `cancel`, `eject`, `dropFileCache` |
+| JNI JSON | `core-native/jni/json.h` | minimal strict parser/writer, `\uXXXX` + surrogate pairs |
+| Kotlin boundary | `.../engine/NativeEngine.kt`, `.../engine/Json.kt`, `Native.kt` | marshalling, error mapping, UTF-8 assembly |
+| CPU topology | `.../engine/CpuTopology.kt` | perf cores from `scaling_max_freq`, `online` parsing |
+| Smoke harness | `app/src/debug/.../SmokeTestReceiver.kt` (+ debug manifest) | debug source set only; release has no exported receiver |
+
+The JNI contract is in `core-native/SCHEMAS.md` and describes only what is implemented.
+
+### 5.2 Host tests — 30/30, 0 failures
+
+```
+com.universalllm.app.engine.gguf.ClassifierTest      tests=10
+com.universalllm.app.engine.gguf.GgufParserTest      tests=12
+com.universalllm.app.engine.Utf8AccumulatorTest      tests=8
+total=30 failures=0
+```
+
+Parser coverage: v2/v3 accepted, v1/bad magic rejected, truncation sweep (`NeedMore` is
+monotonic and always makes progress), tensor offsets sum to `fileSize − dataStart`, a
+5000-entry string vocab header, nested arrays, alignment 64, header larger than file.
+
+`Utf8AccumulatorTest` covers characters split across every byte boundary, the end-of-stream
+replacement for a truncated character, and empty chunks. This is why streaming is done in
+bytes and assembled in Kotlin.
+
+### 5.3 On-device end-to-end (0.5B Q4_K_M, Qwen2.5-Instruct)
+
+```
+SMOKE start model=/data/data/com.universalllm.app/files/models-internal/qwen05.gguf
+             prompt="Say hello in exactly five words." maxTokens=48
+inspect: arch=qwen2 class=Dense blocks=24 embd=896 heads=14 kvHeads=[2] ctxTrain=32768
+         window=null tensors=291 tensorBytes=485452288 dataStart=5947744
+         total=491400032 chatTemplate=true
+threads=4 online=8 memTotal=7591252 kB memAvailable=2630124 kB
+load: 599.409 ms ctx=512 batch=256 threads=4 kvFallback=false rss=792528 kB
+generate: prompt=15 generated=9 prefill=187.896 ms decode=250.169 ms
+          tokPerSec=35.9757 kvReused=0 turnsDropped=0 cancelled=false
+          rss=796820 kB read_bytes=49152 rchar=22035422
+text: Hello! How can I help you today?
+eject: wasLoaded=true 70.0764 ms rss=184752 kB
+SMOKE done in 1269 ms
+```
+
+Confirms: embedded chat template used, Q8_0 KV + flash attention accepted without fallback,
+mmap (`read_bytes` = 48 KiB for the whole run, i.e. the weights were faulted from page cache,
+not copied), coherent output, and RSS returning to ~185 MB after eject.
+
+### 5.4 Acceptance: load → eject ×10, no RSS growth
+
+nCtx 256, batch 256, 4 threads, same model, 400 ms between cycles:
+
+```
+cycle 1/10  load=735.138 ms eject=77.6015 ms rssAfterLoad=774876 kB rssAfterEject=184696 kB growth=0 kB
+cycle 2/10  load=697.271 ms eject=78.8737 ms rssAfterLoad=774568 kB rssAfterEject=184332 kB growth=-364 kB
+cycle 3/10  load=696.885 ms eject=79.3919 ms rssAfterLoad=775156 kB rssAfterEject=185072 kB growth=376 kB
+cycle 4/10  load=680.441 ms eject=76.5367 ms rssAfterLoad=774960 kB rssAfterEject=184496 kB growth=-200 kB
+cycle 5/10  load=686.711 ms eject=78.7236 ms rssAfterLoad=775560 kB rssAfterEject=185316 kB growth=620 kB
+cycle 6/10  load=676.969 ms eject=76.6435 ms rssAfterLoad=775600 kB rssAfterEject=185432 kB growth=736 kB
+cycle 7/10  load=670.325 ms eject=78.2111 ms rssAfterLoad=775636 kB rssAfterEject=185468 kB growth=772 kB
+cycle 8/10  load=697.416 ms eject=77.4587 ms rssAfterLoad=775700 kB rssAfterEject=185556 kB growth=860 kB
+cycle 9/10  load=656.964 ms eject=73.5541 ms rssAfterLoad=775484 kB rssAfterEject=184744 kB growth=48 kB
+cycle 10/10 load=673.934 ms eject=80.6316 ms rssAfterLoad=775664 kB rssAfterEject=184864 kB growth=168 kB
+CYCLE done: maxRssAfterLoad=775700 kB rssAfterEject=184696…184864 kB growth=168 kB over 10 cycles
+```
+
+RSS returns to 184.7–185.6 MB after every cycle and oscillates (it goes back *down*), i.e.
+no monotonic growth. Eject is 73–81 ms, load 657–735 ms warm. The eject path frees context →
+model → `llama_backend_free()` → `mallopt(M_PURGE, 0)`; the next load re-runs
+`llama_backend_init()`.
+
+### 5.5 Storage benchmark — internal vs external app dir (no microSD on this phone)
+
+The phone has no microSD slot, and scoped storage blocks arbitrary shared storage, so the real
+choice is app-internal (`filesDir`, f2fs/ext4) vs external app dir (`/sdcard/Android/data/...`,
+FUSE). Cold loads were forced with `posix_fadvise(POSIX_FADV_DONTNEED)` on the model file, and
+`/proc/self/io` `read_bytes` proves the read really hit storage.
+
+| Location | Cold load (3 runs) | `read_bytes` per load | eject |
+|---|---|---|---|
+| external app dir (FUSE) | 1173 / 996 / 983 ms | 491,778,048 / 491,413,504 / 491,401,216 B | 68–76 ms |
+| app internal (`filesDir`) | 1179 / 1172 / 1199 ms | 491,401,216 B every run | 88–92 ms |
+
+Both read exactly the 491,400,032-byte model. The difference is inside run-to-run noise, so
+**storage location is not a performance lever on this device**; choose internal because it
+needs no permissions, has no FUSE layer and is not scanned by the media provider. External app
+dir stays as the dev/import location.
+
+First-ever load (all pages cold, freshly copied file) was 3170 ms; that is the realistic
+"after reboot / after download" number.
+
+### 5.6 Sustained throughput and thermals
+
+120 s run, nCtx 8192, greedy, `ignoreEos`, counting task:
+
+```
+SUSTAIN result: wall=147578 ms generated=2880 cancelled=false decode=147372.0 ms
+tokPerSec=19.5424
+windows=[19.6,18.7,22.0,20.6,18.8,19.3,19.8,19.5,17.5,16.7,14.7,17.3,17.8,17.3,17.1,
+         16.9,17.1,17.5,19.7,18.9,20.4,20.6,21.5,22.4,23.4,24.1,23.2,21.7,22.2,22.2]
+SUSTAIN eject: 72.237 ms rss=185932 kB
+```
+
+5-second windows never collapse: minimum 14.7 tok/s, maximum 24.1, ending at 22.2. Mean over
+the whole 2.5 min is **19.5 tok/s**; this is the number to quote, not the 36 tok/s burst from a
+15-token prompt in §5.3. cpuss thermal zones measured 60.4–62.1 °C during the run; no throttle
+step change was observed.
+
+### 5.7 Cancel
+
+Starting a 60 s run and broadcasting cancel after ~13 s:
+
+```
+CANCEL requested
+SUSTAIN result: wall=13486 ms generated=275 cancelled=true decode=13304.4 ms tokPerSec=20.6698
+SUSTAIN eject: 76.0736 ms rss=185960 kB
+```
+
+The atomic flag is observed both by the decode loop and by llama.cpp's
+`llama_set_abort_callback`, so prefill is interruptible too. Eject immediately after a cancel
+works.
+
+### 5.8 Deviations from the spec (all deliberate, also in VERSIONS.md)
+
+1. **Token bytes, not strings, cross JNI.** Native emits raw UTF-8 bytes to
+   `NativeTokenSink.onTokenBytes(ByteArray)`; Kotlin assembles characters with the unit-tested
+   `Utf8Accumulator` before calling the public `TokenSink.onToken(String)`. A token can end
+   mid-character.
+2. **`dropFileCache(path)` added.** Not in §7. `posix_fadvise(DONTNEED)` after eject returns a
+   model's clean page cache immediately; it is also the only way to get cold-load numbers
+   without root on this phone. Best-effort, never throws.
+3. **`ignoreEos` and `windowTokPerSec`.** Benchmark-only fields used to measure sustained
+   throughput instead of answer length. Not used by the UI path.
+4. **Engine is not yet the `Engine` interface/`InferenceService`/`RealEngine`.** M2 delivers the
+   engine core and the debug harness; the `Engine` implementation, `InferenceService` and
+   `RealEngine` are the remaining engine-track work (§12 M2/M3 boundary), so the UI swap is
+   not yet one line.
+
+### 5.9 Operational notes for whoever runs this next
+
+* **Android freezes cached apps.** A broadcast started on a force-stopped app got frozen
+  mid-generation (0 % CPU, RSS reclaimed) after the OEM "osense" shrinker ran. Run the
+  activity first, or set
+  `adb shell device_config put activity_manager_native_boot use_freezer false`. Otherwise a
+  long benchmark silently hangs.
+* **Create model directories from the app**, not from `adb shell`. A directory created by
+  `adb shell` is owned by `shell:ext_data_rw` and the app cannot traverse it; `chmod 644` on
+  the file is also required if `adb shell cp` put it there.
+* `adb shell am broadcast --es prompt 'text with spaces'` must be quoted *on the device*
+  (single quotes inside the outer PowerShell string), or only the first word arrives.
+* `adb push` takes a PC-local source; to move a file between device paths use `adb shell cp`.
+* `Os.posix_fadvise` is hidden SDK API and does not compile; that is why `dropFileCache` is in
+  the JNI layer.
+
+---
+
+## 6. Next: M3 (planner + profiler)
+
+Per §12 M3: `profileDevice` (RAM budget from `ActivityManager.MemoryInfo` +
+`/proc/meminfo`, CPU/ABI/vulkan facts, measured tok/s from a short calibration run),
+`plan(modelInfo, deviceProfile) → Plan` with the §6.4 resident-fraction rules and the
+"why not bigger" explanation, `telemetry`, and the in-app `/proc/self/io` readability check
+carried over from M1. Then M4 (HF networking/downloads with `lfs.oid` verification) and M5
+(`Engine` implementation, `InferenceService`, `RealEngine`).

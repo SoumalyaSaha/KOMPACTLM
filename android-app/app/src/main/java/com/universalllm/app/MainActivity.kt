@@ -14,6 +14,10 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Create the app-owned external models dir early. If adb creates it instead, the
+        // directory is owned by shell and the app cannot traverse it on some ROMs.
+        getExternalFilesDir("models")?.mkdirs()
+
         val info = runCatching { Native.version() }
             .getOrElse { "JNI failure: ${it::class.java.simpleName}: ${it.message}" }
 

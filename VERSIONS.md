@@ -18,8 +18,8 @@ Created: 2026-12-11. **Do not bump any pin mid-project** (BUILD_SPEC §4).
 
 Consequences accepted: the native layer is llama.cpp's own C API behind a thin JNI wrapper,
 starting from upstream's `llama.android` example. `parseGgufPrefix`, `inspectLocal`,
-`profileDevice`, `plan`, `telemetry` are implemented in Kotlin; only `loadModel`, `generate`,
-`cancel`, `eject` cross JNI (§7).
+`profileDevice`, `plan`, `telemetry` are implemented in Kotlin; only `version`, `loadModel`,
+`generate`, `cancel`, `eject` and `dropFileCache` (added in M2, see §6) cross JNI (§7).
 
 ---
 
@@ -80,7 +80,6 @@ Per §5 rule 10 and §11 step 1.
 | JDK | **17.0.21.1** (Temurin, `D:\Android\jdk17`) | pinned via `JAVA_HOME` |
 | **llama.cpp commit** | **`1579b02545274244eb159d204218d8dfab37baf0` (tag `v1.1.1`)** | git submodule at `core-native/llama.cpp` |
 | CMake used by Gradle | 3.22.1 (`externalNativeBuild.cmake.version`) | pinned in `app/build.gradle.kts` |
-| **llama.cpp commit** | to be pinned as a submodule in M1 | pending |
 | `abiFilters` | `arm64-v8a` only | M1 |
 | min/target SDK | `minSdk 28`, `targetSdk 36` | M1 |
 | C++ runtime | `c++_static` (§4) | M1 |
@@ -132,3 +131,41 @@ equal to the pinned tag.
 and used that during the first build even though 36.0.0 was already present. `buildToolsVersion`
 is now pinned to `36.0.0` explicitly. This is the §4 "don't let the build auto-pick" rule applied
 to build-tools, not just NDK.
+
+---
+
+## 6. M2 engine facts and deviations
+
+Measured on the test device with Qwen2.5-0.5B-Instruct Q4_K_M (491,400,032 B). Full evidence in
+HANDOFF §5.
+
+| Item | Value |
+|---|---|
+| llama.cpp API used | non-deprecated v1.1.1 path: `llama_batch_ext_init` / `llama_batch_ext_add_token` / `llama_batch_ext_set_pos` / `llama_batch_ext_set_output_logits` / `llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)` |
+| KV cache | `GGML_TYPE_Q8_0` K and V, `LLAMA_FLASH_ATTN_TYPE_AUTO`; automatic f16/f16 fallback if context creation fails |
+| Load mode | `LLAMA_LOAD_MODE_MMAP`, `mlock` off by default (§6.5) |
+| Context hygiene | `n_ubatch = min(n_batch, 512)`, `n_seq_max = 1` |
+| Streaming unit | raw UTF-8 **bytes** across JNI, assembled in Kotlin (`Utf8Accumulator`) |
+| Host tests | **30** (parser 12, classifier 10, UTF-8 accumulator 8), all green |
+| Load (warm page cache) | 657–735 ms (nCtx 256) · 599 ms (nCtx 512) |
+| Load (cold, after `POSIX_FADV_DONTNEED`) | 983–1199 ms |
+| Load (first ever, all pages cold) | 3170 ms |
+| Eject | **73–81 ms**, idempotent, RSS back to ~184.9 MB |
+| 10× load/eject | RSS growth **168 kB** over 10 cycles, non-monotonic |
+| Burst tok/s | 36.0 (15-token prompt, nCtx 512) |
+| **Sustained tok/s** | **19.5 mean over 2.5 min**; 5 s windows 14.7–24.1, no collapse |
+| Cancel | observed within one token; prefill interruptible via `llama_set_abort_callback` |
+
+### M2 deviations (deliberate, documented in HANDOFF §5.8)
+
+1. **Token bytes cross JNI, not strings.** Public `TokenSink.onToken(String)` is fed by
+   `Utf8Accumulator` in Kotlin so mid-character splits are covered by unit tests.
+2. **`dropFileCache(path)` added to the JNI surface.** `posix_fadvise(POSIX_FADV_DONTNEED)`,
+   best-effort, never throws. Needed because the phone cannot `drop_caches` (no root) and
+   because `android.system.Os.posix_fadvise` is hidden SDK API.
+3. **`ignoreEos` + `windowTokPerSec`.** Benchmark-only request/response fields for sustained
+   throughput; not used by the UI path.
+4. **`nCtx` default is 4096** in the native contract and the Kotlin wrapper (the earlier draft
+   used 2048). Callers still pass an explicit value from the planner in M3.
+5. **Android freezes cached apps**, so device benchmarks must run with the app foreground or
+   `use_freezer=false`; recorded because it will affect service-only testing in M5.

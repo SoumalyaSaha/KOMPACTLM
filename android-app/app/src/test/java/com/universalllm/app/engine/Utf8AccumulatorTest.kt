@@ -69,4 +69,16 @@ class Utf8AccumulatorTest {
         val acc = Utf8Accumulator()
         assertEquals("", acc.accept(ByteArray(0)))
     }
+
+    @Test
+    fun flushReleasesATruncatedCharacterAsReplacement() {
+        val acc = Utf8Accumulator()
+        // First two bytes of a 3-byte character, then the stream ends.
+        assertEquals("", acc.accept("€".toByteArray().copyOfRange(0, 2)))
+        assertEquals(2, acc.pendingBytes)
+        val tail = acc.flush()
+        assertEquals("\uFFFD", tail)
+        assertEquals(0, acc.pendingBytes)
+        assertEquals("", acc.flush())
+    }
 }

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug-only smoke hook (BUILD_SPEC §10). Merged into debug builds only; release has no
+     exported receiver. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <receiver
+            android:name=".SmokeTestReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.universalllm.app.SMOKE" />
+                <action android:name="com.universalllm.app.SMOKE_CYCLE" />
+                <action android:name="com.universalllm.app.SMOKE_SUSTAIN" />
+                <action android:name="com.universalllm.app.SMOKE_LOAD" />
+                <action android:name="com.universalllm.app.SMOKE_CANCEL" />
+            </intent-filter>
+        </receiver>
+    </application>
+
+</manifest>
