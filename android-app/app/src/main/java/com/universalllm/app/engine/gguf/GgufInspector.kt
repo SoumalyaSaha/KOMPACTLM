@@ -1,6 +1,7 @@
 package com.universalllm.app.engine.gguf
 
 import com.universalllm.app.engine.Json
+import com.universalllm.app.engine.JsonValue
 import java.io.File
 import java.io.RandomAccessFile
 import kotlin.math.max
@@ -105,6 +106,7 @@ object GgufInspector {
             "shardIndex" to info.shardIndex,
             "shardCount" to info.shardCount,
             "tensorCount" to info.tensorCount,
+            "kvCount" to info.kvCount,
             "tensorBytes" to info.tensorBytes,
             "blockCount" to info.blockCount,
             "embeddingLength" to info.embeddingLength,
@@ -122,6 +124,62 @@ object GgufInspector {
             "modelClass" to Classifier.classifyModel(info).name,
             "bytesByClass" to bytesByClass,
             "tensors" to tensorJson,
+        )
+    }
+
+    /**
+     * Rebuilds a [GgufInfo] from [toJson] output.
+     *
+     * Needed because the §7 surface is string-in/string-out: the planner is handed the JSON the
+     * inspector produced, not a live object. Unknown extra fields (`modelClass`, `bytesByClass`)
+     * are ignored on purpose, so an older parser can still read a newer payload.
+     */
+    fun fromJson(json: JsonValue): GgufInfo? {
+        if (!json.bool("ok", false)) return null
+
+        val tensors = json.arr("tensors").mapNotNull { tensor ->
+            val name = tensor.str("name")
+            if (name.isEmpty()) return@mapNotNull null
+            GgufTensor(
+                name = name,
+                dims = tensor.arr("dims").map { it.longOrNull() ?: 0L },
+                type = tensor.int("type"),
+                offset = tensor.long("offset"),
+                size = tensor.long("size"),
+            )
+        }
+
+        val headCountKv = json.arr("headCountKv")
+            .map { it.intOrNull() ?: 0 }
+            .takeIf { it.isNotEmpty() }
+
+        return GgufInfo(
+            version = json.int("version"),
+            arch = json.str("arch").takeIf { it.isNotEmpty() },
+            name = json.str("name").takeIf { it.isNotEmpty() },
+            fileType = json.field("fileType")?.intOrNull(),
+            alignment = json.int("alignment", 32),
+            dataStart = json.long("dataStart"),
+            fileSize = json.long("fileSize"),
+            tensorCount = json.int("tensorCount", tensors.size),
+            kvCount = json.int("kvCount"),
+            tensors = tensors,
+            blockCount = json.field("blockCount")?.intOrNull(),
+            embeddingLength = json.field("embeddingLength")?.intOrNull(),
+            headCount = json.field("headCount")?.intOrNull(),
+            headCountKv = headCountKv,
+            headCountKvIsArray = json.bool("headCountKvIsArray", headCountKv != null),
+            keyLength = json.field("keyLength")?.intOrNull(),
+            valueLength = json.field("valueLength")?.intOrNull(),
+            contextLength = json.field("contextLength")?.intOrNull(),
+            expertCount = json.field("expertCount")?.intOrNull(),
+            expertUsedCount = json.field("expertUsedCount")?.intOrNull(),
+            slidingWindow = json.field("slidingWindow")?.intOrNull(),
+            hasChatTemplate = json.bool("hasChatTemplate"),
+            tokenizerModel = json.str("tokenizerModel").takeIf { it.isNotEmpty() },
+            totalModelBytes = json.long("totalModelBytes", json.long("fileSize")),
+            shardIndex = json.field("shardIndex")?.intOrNull(),
+            shardCount = json.field("shardCount")?.intOrNull(),
         )
     }
 }

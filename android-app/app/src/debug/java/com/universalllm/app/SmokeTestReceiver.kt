@@ -7,9 +7,14 @@ import android.os.SystemClock
 import android.util.Log
 import com.universalllm.app.engine.profiler.CpuInfo
 import com.universalllm.app.engine.profiler.Profiler
+import com.universalllm.app.engine.Engine
+import com.universalllm.app.engine.Json
 import com.universalllm.app.engine.NativeEngine
 import com.universalllm.app.engine.gguf.Classifier
 import com.universalllm.app.engine.gguf.GgufInspector
+import com.universalllm.app.engine.planner.KvType
+import com.universalllm.app.engine.planner.Planner
+import com.universalllm.app.engine.telemetry.TelemetrySampler
 import java.io.File
 
 /**
@@ -58,6 +63,23 @@ class SmokeTestReceiver : BroadcastReceiver() {
                     Log.e(TAG, "PROFILE failed: ${t.javaClass.simpleName}: ${t.message}", t)
                 }
             }, "ullm-profile").start()
+            return
+        }
+        if (action == ACTION_SMOKE_PLAN) {
+            val model = intent.getStringExtra("model")
+            if (model.isNullOrBlank()) {
+                Log.e(TAG, "PLAN: missing --es model")
+                return
+            }
+            val prompt = intent.getStringExtra("prompt") ?: "List the first ten prime numbers."
+            val maxTokens = intent.getIntExtra("maxTokens", 32)
+            Thread({
+                try {
+                    runPlan(context, model, prompt, maxTokens)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "PLAN failed: ${t.javaClass.simpleName}: ${t.message}", t)
+                }
+            }, "ullm-plan").start()
             return
         }
         if (action != ACTION_SMOKE && action != ACTION_SMOKE_CYCLE &&
@@ -250,6 +272,87 @@ class SmokeTestReceiver : BroadcastReceiver() {
         Log.i(TAG, "SUSTAIN done in ${SystemClock.elapsedRealtime() - started} ms")
     }
 
+    /**
+     * §10 end-to-end engine run: inspect → profile → plan → load (verbose) → generate →
+     * telemetry → eject, with no UI.
+     *
+     * The point of this action is evidence: it logs the planner's *estimated* KV and compute
+     * buffer next to llama.cpp's own load log (`ULLM-native` tag), so the formulas can be checked
+     * against reality instead of being assumed correct.
+     */
+    private fun runPlan(context: Context, path: String, prompt: String, maxTokens: Int) {
+        val started = SystemClock.elapsedRealtime()
+        val model = resolveModel(context, path)
+        val modelsDir = context.getExternalFilesDir("models")?.absolutePath
+            ?: context.filesDir.absolutePath
+
+        val infoJson = Engine.inspectLocal(model.absolutePath)
+        val deviceJson = Engine.profileDevice(modelsDir, force = true)
+        val planJson = Engine.plan(infoJson, deviceJson, """{"preset":"Balanced"}""")
+        Log.i(TAG, "PLAN device=$deviceJson")
+        Log.i(TAG, "PLAN plan=$planJson")
+        val plan = Json.parse(planJson)
+        if (!plan.bool("ok")) {
+            Log.e(TAG, "PLAN failed: ${plan.str("error")}")
+            return
+        }
+
+        val info = GgufInspector.inspectFile(model.absolutePath)
+        val kvPerToken = Planner.kvPerTokenBytes(info, KvType.Q8_0) ?: 0.0
+        val ctx = plan.int("autoFitCtx").coerceIn(512, 4096)
+        val expectedKv = (kvPerToken * ctx).toLong()
+        // The comparison must use the ubatch the engine will actually load with (nBatch 256),
+        // not the planner's 512 default.
+        val expectedCompute = Planner.computeBufferBytes(info, ubatch = 256)
+        Log.i(
+            TAG,
+            "PLAN expect ctx=$ctx kvPerToken=$kvPerToken expectedKvBytes=$expectedKv " +
+                "computeAtUbatch256=$expectedCompute computeBufferBytes=${plan.long("computeBufferBytes")} " +
+                "overheadBytes=${plan.long("overheadBytes")} " +
+                "hotBytes=${plan.long("hotBytes")} estTokPerSec=${plan.double("estTokPerSec")}",
+        )
+
+        val threads = CpuInfo.read(cap = 4).performanceCores
+        val load = NativeEngine.load(
+            model.absolutePath,
+            NativeEngine.Config(
+                nCtx = ctx,
+                nBatch = 256,
+                nThreads = threads,
+                nThreadsBatch = threads,
+                kvType = "q8_0",
+                verbose = true,
+            ),
+        )
+        Log.i(TAG, "PLAN load=${load.loadMs} ms ctx=${load.ctx} ${rssLine()}")
+
+        // Prime the sampler *after* the load so the window covers generation, not mmap faults.
+        val sampler = TelemetrySampler()
+        sampler.sample(modelFileBytes = model.length())
+
+        val text = StringBuilder()
+        val stats = NativeEngine.generate(
+            messages = listOf(NativeEngine.Message("user", prompt)),
+            params = NativeEngine.Params(maxTokens = maxTokens, temperature = 0.0f),
+        ) { piece -> text.append(piece) }
+
+        val snapshot = sampler.sample(
+            tokensGenerated = stats.generatedTokens.toLong(),
+            modelFileBytes = model.length(),
+        )
+        Log.i(
+            TAG,
+            "PLAN generate prompt=${stats.promptTokens} generated=${stats.generatedTokens} " +
+                "decode=${stats.decodeMs} ms tokPerSec=${stats.tokPerSec} " +
+                "text=\"${text.toString().replace("\n", "\\n")}\"",
+        )
+        if (snapshot != null) Log.i(TAG, "PLAN telemetry ${snapshot.toJson()}")
+
+        val eject = NativeEngine.eject()
+        Log.i(TAG, "PLAN eject=${eject.ms} ms ${rssLine()}")
+        Log.i(TAG, "PLAN done in ${SystemClock.elapsedRealtime() - started} ms")
+    }
+
     // ---- storage / load timing --------------------------------------------------------------
 
     /**
@@ -332,5 +435,6 @@ class SmokeTestReceiver : BroadcastReceiver() {
         const val ACTION_SMOKE_LOAD = "com.universalllm.app.SMOKE_LOAD"
         const val ACTION_SMOKE_CANCEL = "com.universalllm.app.SMOKE_CANCEL"
         const val ACTION_SMOKE_PROFILE = "com.universalllm.app.SMOKE_PROFILE"
+        const val ACTION_SMOKE_PLAN = "com.universalllm.app.SMOKE_PLAN"
     }
 }

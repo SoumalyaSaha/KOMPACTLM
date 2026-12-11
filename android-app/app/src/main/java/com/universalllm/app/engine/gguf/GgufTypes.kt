@@ -89,8 +89,13 @@ data class GgufInfo(
 
     /** Falls back to the scalar head count when the GGUF omits a key/value length. */
     fun effectiveKeyLength(): Int? = keyLength ?: embeddingLength?.let { e ->
-        headCount?.let { h -> if (h > 0) e / h else null }
+        headCount?.takeIf { it > 0 }?.let { h -> e / h }
     }
 
     fun effectiveValueLength(): Int? = valueLength ?: effectiveKeyLength()
+
+    /** Vocabulary size from the token embedding matrix, when the model has one. */
+    fun vocabSize(): Long? =
+        tensors.firstOrNull { it.name.startsWith("token_embd") }
+            ?.dims?.getOrNull(1)?.takeIf { it > 0 }
 }

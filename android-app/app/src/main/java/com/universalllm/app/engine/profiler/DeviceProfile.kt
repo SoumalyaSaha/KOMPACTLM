@@ -4,6 +4,22 @@ import com.universalllm.app.engine.Json
 import com.universalllm.app.engine.JsonValue
 
 /**
+ * The subset of a device profile the planner needs.
+ *
+ * An interface, not the concrete class, so the planner's rules can be exercised against a fake
+ * device in host tests (a 24 GB phone, a 1 GB phone, unmeasured bandwidth) without a real
+ * `/proc/meminfo`. [DeviceProfile] implements it.
+ */
+interface DeviceProfileLike {
+    val memAvailableBytes: Long
+    val freeStorageBytes: Long
+    val flashSeqMBps: Double
+    val ramMBps: Double
+    val flashMeasured: Boolean
+    val ramMeasured: Boolean
+}
+
+/**
  * What the planner is allowed to assume about the phone (BUILD_SPEC §6.3, §7 `profileDevice`).
  *
  * Memory and storage fields are *live*: they are re-read on every call because another app can
@@ -13,19 +29,19 @@ import com.universalllm.app.engine.JsonValue
 data class DeviceProfile(
     // live
     val memTotalBytes: Long,
-    val memAvailableBytes: Long,
+    override val memAvailableBytes: Long,
     val swapTotalBytes: Long,
     val swapFreeBytes: Long,
-    val freeStorageBytes: Long,
+    override val freeStorageBytes: Long,
     val totalStorageBytes: Long,
     val modelsDir: String,
     // measured or estimated, cached
-    val flashSeqMBps: Double,
+    override val flashSeqMBps: Double,
     val flashRandMBps: Double,
     val flashDirect: Boolean,
-    val flashMeasured: Boolean,
-    val ramMBps: Double,
-    val ramMeasured: Boolean,
+    override val flashMeasured: Boolean,
+    override val ramMBps: Double,
+    override val ramMeasured: Boolean,
     val performanceCores: Int,
     val onlineCores: Int,
     val maxFreqKHz: Long,
@@ -36,7 +52,7 @@ data class DeviceProfile(
     val sdkInt: Int,
     val pageSizeBytes: Int,
     val measuredAtEpochMs: Long,
-) {
+) : DeviceProfileLike {
     val memTotalMiB: Long get() = memTotalBytes / (1L shl 20)
     val memAvailableMiB: Long get() = memAvailableBytes / (1L shl 20)
     val freeStorageGiB: Double get() = freeStorageBytes / (1024.0 * 1024.0 * 1024.0)

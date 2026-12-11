@@ -775,10 +775,17 @@ Java_com_universalllm_app_Native_benchRamBandwidth(JNIEnv * env, jobject /*thiz*
         std::memset(destination, 0, static_cast<size_t>(size));
 
         double best = 0.0;
+        std::uint64_t checksum = 0;
         for (int i = 0; i < count; ++i) {
             const Clock::time_point start = Clock::now();
             std::memcpy(destination, source, static_cast<size_t>(size));
             const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
+
+            // The copy must be *read* or -O3 deletes it: destination is otherwise only freed, and
+            // a dead memcpy turns this benchmark into the cost of two clock calls (measured
+            // 1.0e10 "MB/s" on the test phone before this line existed).
+            checksum = checksum * 31u + static_cast<unsigned char>(destination[size / 2]);
+
             if (seconds > 0.0) {
                 // Counted twice: the copy reads and writes.
                 const double mbps = (static_cast<double>(size) * 2.0 / seconds) / 1e6;
@@ -793,6 +800,7 @@ Java_com_universalllm_app_Native_benchRamBandwidth(JNIEnv * env, jobject /*thiz*
         json += ",\"mbps\":" + ullm::jsonNumber(best);
         json += ",\"bytes\":" + std::to_string(size);
         json += ",\"rounds\":" + std::to_string(count);
+        json += ",\"checksum\":" + std::to_string(checksum);
         json += "}";
         return toJava(env, json);
     } catch (...) {

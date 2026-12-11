@@ -16,6 +16,7 @@
 | 7B negative control (`-lm none`) | **Killed during load** — MemAvailable collapsed to 163 MB |
 | **M1 build chain** | **DONE** — APK installs and logs `llama 1.1.1`, NEON+DOTPROD+FP16, 16 KB-aligned `.so`, `-O3` |
 | **M2 engine** | **DONE** — GGUF parser/classifier (29 host tests), JNI `loadModel`/`generate`/`cancel`/`eject`, 26 tok/s on 0.5B, eject 73–81 ms, 10× load/eject flat at 184.9 MB RSS |
+| **M3 planner/profiler/telemetry** | **DONE** — flash 991 MB/s, RAM 13,046 MB/s, planner KV exact (**25.50 MiB** measured), compute buffer **−0.48 %**, 120 host tests, §7 JSON contract end-to-end on device |
 | Test device | realme 14 Pro Lite 5G (RMX3990), Snapdragon 7s Gen 2, Android 16 |
 | Toolchain | SDK 36 / build-tools 36.0.0 / NDK 29.0.14206865 / CMake 3.22.1 / AGP 8.13.2 / Gradle 8.14.3 / Kotlin 2.2.20 / JDK 17 |
 
@@ -463,11 +464,187 @@ works.
 
 ---
 
-## 6. Next: M3 (planner + profiler)
+## 6. M3 — profiler, planner, telemetry (DONE)
 
-Per §12 M3: `profileDevice` (RAM budget from `ActivityManager.MemoryInfo` +
-`/proc/meminfo`, CPU/ABI/vulkan facts, measured tok/s from a short calibration run),
-`plan(modelInfo, deviceProfile) → Plan` with the §6.4 resident-fraction rules and the
-"why not bigger" explanation, `telemetry`, and the in-app `/proc/self/io` readability check
-carried over from M1. Then M4 (HF networking/downloads with `lfs.oid` verification) and M5
-(`Engine` implementation, `InferenceService`, `RealEngine`).
+Per §12 M3: `profileDevice`, `plan(modelInfo, deviceProfile) → Plan` with the §6.4
+resident-fraction rules and the "why not bigger" explanation, `telemetry`, and the in-app
+`/proc/self/io` readability check carried over from M1.
+
+### 6.1 What exists now
+
+| Area | Files | What it does |
+|---|---|---|
+| Device profiler | `profiler/MemInfo.kt`, `CpuInfo.kt`, `PageSize.kt`, `Profiler.kt`, `BenchCacheStore.kt` | `/proc/meminfo` + `StatFs`; online cpulist, per-policy max freq, perf-core count; `AT_PAGESZ` from `/proc/self/auxv`; native flash and RAM bandwidth, cached 7 days |
+| Planner | `planner/Planner.kt`, `planner/Guardrail.kt` | weights/KV/overhead model, AutoFit, resident-fraction cliff, badges, `toJson` |
+| Telemetry | `telemetry/Telemetry.kt` | 500 ms `/proc` sampler: RSS split, faults, `/proc/self/io`, CPU %, decode tok/s, streaming alert |
+| §7 facade | `Engine.kt` + `GgufInspector.fromJson` | `inspectLocal` / `profileDevice` / `plan`, string in → JSON out, never throws |
+| Native | `universal_llm.cpp` | `benchFileRead` (`O_DIRECT` with buffered fallback), `benchRamBandwidth` |
+| Debug harness | `SmokeTestReceiver.kt` | `SMOKE_PROFILE`, `SMOKE_PLAN` (inspect → profile → plan → load verbose → generate → telemetry → eject) |
+
+### 6.2 Host tests — 120/120, 0 failures
+
+```
+EngineJsonTest = 8            GgufParserTest = 12          PlannerTest = 34
+ClassifierTest = 10           BenchCacheStoreTest = 7      CpuInfoTest = 9
+DeviceProfileTest = 6         MemInfoTest = 7              PageSizeTest = 5
+TelemetryParsersTest = 6      TelemetrySamplerTest = 7     Utf8AccumulatorTest = 8
+```
+
+The planner suite runs synthetic GGUFs (dense, MoE, sharded, sliding-window, missing
+`head_count_kv`) against a 24 GB phone, a 1 GB phone and this phone's real 2.4 GB
+`MemAvailable`, so the verdicts are pinned rather than eyeballed.
+
+### 6.3 Profiler, measured on the test phone
+
+| Measurement | Value | Notes |
+|---|---|---|
+| Flash sequential | **991–1,032 MB/s** | `O_DIRECT` accepted, best of two passes with cache eviction |
+| Flash random (equal volume) | **1,021 MB/s** | same bytes read, random offsets — this flash controller does not care |
+| RAM copy bandwidth | **13,046 MB/s** | after the DCE fix below; the first run reported 1.03e10 "MB/s" |
+| Performance cores | **4 of 8** | kernel online list, `scaling_max_freq` = 2.4 GHz |
+| Page size | **4096 B** | `/proc/self/auxv` `AT_PAGESZ` |
+| Profile total | **541 ms** with both benchmarks; cached calls are ~15 ms |
+
+The **RAM benchmark bug is worth remembering**: `memcpy` into a buffer that is never read is
+dead-code-eliminated at `-O3`, so the first version timed two `Clock::now()` calls and
+"measured" 1.03e10 MB/s — 800× too fast. The fix reads a byte of the destination after each
+copy and folds it into a checksum that is returned in the JSON, so the compiler cannot remove
+the copy *and* a future regression is visible. A `ByteArray` version of the same benchmark
+also cannot exist: a 256 MB source/destination pair exceeds ART's 384 MB heap
+(`OutOfMemoryError` was observed), which is why it is native.
+
+`ProfileDevice` re-reads memory, free storage and topology on every call (another app can take
+500 MB between two generations) and only the two bandwidth numbers are cached, in
+`<modelsDir>/.ullm-bench.json` (atomic write, corrupt-safe, 7-day TTL).
+
+### 6.4 Planner formulas, calibrated against a real load log
+
+The `SMOKE_PLAN` run loads the 0.5B with `"verbose": true`, which routes llama.cpp's own
+loader log to logcat under `ULLM-native`. That turns the planner from "estimated" into
+"checked":
+
+| Quantity | Planner | llama.cpp log | Error |
+|---|---|---|---|
+| KV cache @ 4096, Q8_0 | 26,738,688 B = **25.50 MiB** | `llama_kv_cache: size = 25.50 MiB (4096 cells, 24 layers), K 12.75 + V 12.75` | **0.00 %** |
+| Compute buffer @ ubatch 256 | 161,480,704 B = **154.01 MiB** | `CPU compute buffer size is 154.7598 MiB, matches expectation` | **−0.48 %** |
+| Peak RSS during decode | — | 846 MB `VmRSS` (384 MB anon + 446 MB file) | — |
+| Decode throughput | 26.9 tok/s (estimated) | **24.8 tok/s** measured | −8 % (provenance stays `Estimated`) |
+
+Two consequences, both now encoded in code:
+
+1. **`ACTIVATION_UBATCH_FACTOR` is 1.14, not 2.0.** The buffer is `vocab × ubatch × 4` (f32
+   logits) plus a small activation term; the old factor of 2 doubled the estimate to 308 MB and
+   would have wrongly refused loadable models on a tight phone. The factor is back-solved from
+   the measurement above and the test asserts the estimate stays within 5 % of 154.7598 MiB.
+2. **The spec's 317 MiB anchor still holds** at ubatch 512 (309.6 MiB by the same formula,
+   −2 %), so the number in §6.4 was not wrong — the earlier decomposition of it was.
+
+The validation run:
+
+```
+PLAN expect ctx=4096 kvPerToken=6528.0 expectedKvBytes=26738688
+     computeAtUbatch256=161480704 computeBufferBytes=322961408
+     overheadBytes=532676608 hotBytes=288450560 estTokPerSec=26.87
+llama_kv_cache: size = 25.50 MiB (4096 cells, 24 layers, 1/1 seqs), K (q8_0): 12.75 MiB, V: 12.75 MiB
+~llama_context: CPU compute buffer size is 154.7598 MiB, matches expectation of 154.7598 MiB
+PLAN generate prompt=9 generated=22 decode=885.4 ms tokPerSec=24.847
+PLAN eject=71.6 ms rss=206620 kB hwm=953436 kB majflt=48 minflt=235351
+PLAN done in 3709 ms
+```
+
+Note `computeBufferBytes` in the plan JSON is the ubatch-512 figure (308 MB) because the
+planner's default is §6.4's ubatch; the harness loads at ubatch 256 and therefore compares
+against `computeBufferBytes(info, 256)`. Both numbers are in the log.
+
+### 6.5 Telemetry, measured mid-generation
+
+```
+{"v":1,"ok":true,"uptimeMs":1037,
+ "memTotalBytes":7773442048,"memAvailableBytes":2190209024,"modelFileBytes":491400032,
+ "rssBytes":846204928,"rssAnonBytes":384446464,"rssFileBytes":445534208,
+ "minflt":235330,"majflt":48,"minfltDelta":1166,"majfltDelta":21,
+ "readBytes":610865152,"readBytesDelta":0,"readMBps":0.0,
+ "cpuPercent":364.5,"decodeTokPerSec":21.2,"tokensDelta":22,
+ "majfltPerToken":0.9545,"streamingFromFlash":false}
+```
+
+* **`RssAnon` 384 MB vs `RssFile` 446 MB** is the whole point of the split: the 446 MB file
+  part is reclaimable mmap'd page cache, so a single `VmRSS` number would claim the model
+  "costs" 846 MB when its real anon cost is 384 MB.
+* **`majfltPerToken` 0.95** on a resident 0.5B, against a threshold of 1,000 — no false
+  positive, and `readBytesDelta = 0` confirms nothing came off storage during decode.
+* **`cpuPercent` 364 %** on 8 cores is real (llama.cpp uses the 4 A78s plus the batch path);
+  the cap is 100 % × online cores, not 100 %.
+
+The streaming alert cannot be exercised on this phone with a model that the planner has not
+already refused: at 2.4 GB available, a 4.68 GB 7B is `TooLarge` (resident fraction 1.92, far
+past the 0.60 cliff), so only an explicit experiment-mode override would load it. The S0 record
+still bounds what the alert would say: the 7B produced **5.54 M major faults** while generating
+a few dozen tokens at 0.20 tok/s, i.e. O(10⁵) faults/token — two orders of magnitude past the
+1,000 threshold. The threshold itself is pinned by host tests (`>1000 × tokens`, strict).
+
+### 6.6 End-to-end §7 contract
+
+`SMOKE_PLAN` exercises the exact string APIs the UI will call, in order, with no UI:
+
+```
+inspectLocal(path)                 → GGUF JSON (with shard totals)
+profileDevice(modelsDir, force)    → device JSON
+plan(infoJson, deviceJson, guard)  → Plan JSON (badge, AutoFit ctx, explanation)
+load(verbose) → generate → telemetry → eject
+```
+
+Plan output for the 0.5B on this phone (abridged):
+
+```json
+{"badge":"FullRamFit","userLabel":"Fully offloadable on RAM",
+ "splitText":"0.5 GB model — all in RAM",
+ "explanation":"0.5 GB model, 1.4 GB budget (59% of 2.3 GB available); hot 0.3 GB + KV 0.2 GB
+                + overhead 0.5 GB; weights, KV and overhead all fit in the budget; context uses
+                the full training length.",
+ "guardrail":"Balanced","budgetBytes":1465108070,"memAvailableBytes":2441846784,
+ "autoFitCtx":32768,"kvBytes":213909504,"computeBufferBytes":322961408,
+ "overheadBytes":532676608,"residentFraction":0.2012,
+ "estTokPerSec":26.87,"estTokPerSecProvenance":"Estimated"}
+```
+
+Every entry point returns `{"v":1,"ok":false,"error":"…"}` instead of throwing, which is what
+lets the UI show a message rather than crash on a truncated GGUF or a deleted file.
+
+### 6.7 Deviations recorded during M3 (all deliberate, also in VERSIONS.md)
+
+1. **`overheadBytes` excludes KV.** §6.4 calls overhead "compute buffer + KV + app" and then
+   has AutoFit divide `(budget − hot − overhead)` by `kv_per_token`, which subtracts KV twice.
+   Overhead is `compute buffer + 200 MB app`; KV is added explicitly in AutoFit, badges and
+   `minWorkingBytes`. Both numbers are in the JSON, so the choice is auditable.
+2. **The resident cliff outranks "it fits".** A file above 60 % of `MemAvailable` is
+   `LoadsButStreams` even when the Off guardrail would make it resident, because one background
+   app is enough to get it killed. This is the S0 62 %-resident observation turned into a rule.
+3. **Sliding-window KV is budgeted at full context.** The per-layer window pattern is not
+   parsed yet, so KV is over-reserved (a warning says so). Over-reserving blocks a model;
+   under-reserving OOMs. The safe direction was chosen.
+4. **`head_count_kv` falls back to `head_count`** when the key is absent (llama.cpp's MHA
+   default). Without the fallback the KV estimate silently collapses to zero.
+5. **Page size comes from `/proc/self/auxv`,** not `Os.sysconf` (hidden SDK API, same reason
+   `posix_fadvise` is in JNI). It is correct on 16 KB-page devices, which this one is not.
+6. **The planner's ubatch default is 512 (spec), the harness loads at 256.** Both are reported
+   so a mismatch cannot hide.
+
+### 6.8 Open items carried forward
+
+* **Real 7B streaming telemetry** (alert firing live) — the shards are no longer on the phone
+  and 4.68 GB does not fit in 16 GB free without deleting the 0.5B; S0's fault counters bound
+  it. Re-run when a larger device or external storage is available.
+* **`.so` packaging A/B** (`-nr` repack) from M1 is still unmeasured.
+* `download` / `cancelDownload` are M4 (HF `lfs.oid` verification, not `ETag`).
+
+---
+
+## 7. Next: M4 (downloads) and M5 (Engine, service, RealEngine)
+
+**M4** is HF networking: resumable, verified downloads keyed on `lfs.oid` from
+`/api/models/{id}/tree/main` (the `resolve/main` ETag is **not** the SHA-256 — see §1.8), into
+internal `filesDir`, with staging and atomic rename. **M5** is the remaining engine-track
+integration: the public `Engine` interface implementation, `InferenceService` (foreground,
+wake-lock-free, freezer-safe), and `RealEngine` so the UI swap is one line.
+

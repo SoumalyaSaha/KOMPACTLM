@@ -19,7 +19,8 @@ Created: 2026-12-11. **Do not bump any pin mid-project** (BUILD_SPEC §4).
 Consequences accepted: the native layer is llama.cpp's own C API behind a thin JNI wrapper,
 starting from upstream's `llama.android` example. `parseGgufPrefix`, `inspectLocal`,
 `profileDevice`, `plan`, `telemetry` are implemented in Kotlin; only `version`, `loadModel`,
-`generate`, `cancel`, `eject` and `dropFileCache` (added in M2, see §6) cross JNI (§7).
+`generate`, `cancel`, `eject`, `dropFileCache` (M2) and `benchFileRead`/`benchRamBandwidth`
+(M3) cross JNI (§7).
 
 ---
 
@@ -169,3 +170,60 @@ HANDOFF §5.
    used 2048). Callers still pass an explicit value from the planner in M3.
 5. **Android freezes cached apps**, so device benchmarks must run with the app foreground or
    `use_freezer=false`; recorded because it will affect service-only testing in M5.
+
+---
+
+## 7. M3 planner / profiler / telemetry facts and deviations
+
+Measured on the test device (Qwen2.5-0.5B-Instruct Q4_K_M, 491,400,032 B). Full run logs in
+HANDOFF §6.
+
+### 7.1 Calibration against llama.cpp's own load log
+
+| Quantity | Planner | llama.cpp (`ULLM-native`) | Error |
+|---|---|---|---|
+| KV @ 4096, Q8_0 | 26,738,688 B (25.50 MiB) | `llama_kv_cache: size = 25.50 MiB` (K 12.75 + V 12.75) | 0.00 % |
+| Compute buffer @ ubatch 256 | 161,480,704 B (154.01 MiB) | `CPU compute buffer size is 154.7598 MiB` | −0.48 % |
+| Compute buffer @ ubatch 512 | 322,961,408 B (308.0 MiB) | — (§6.4 anchor 317 MiB) | −2.8 % |
+| Decode tok/s | 26.87 (estimated) | 24.85 measured | −8 % |
+
+`ACTIVATION_UBATCH_FACTOR` was corrected **2.0 → 1.14**, back-solved from the measurement
+above. The f32 logits term (`vocab × ubatch × 4`) dominates; the old factor doubled the whole
+buffer and would have refused models that fit. A host test now asserts ≤5 % error against
+154.7598 MiB.
+
+### 7.2 Device profiler
+
+| Item | Value |
+|---|---|
+| Flash sequential / random | **991–1,032 / 1,021 MB/s** (`O_DIRECT`, equal-volume random) |
+| RAM copy | **13,046 MB/s** (the first, dead-code-eliminated version reported 1.03e10) |
+| Perf cores | 4 of 8 online (2.4 GHz policy) |
+| Page size | 4096 B from `/proc/self/auxv` `AT_PAGESZ` |
+| Profile cost | 541 ms (both benchmarks), ~15 ms cached |
+| Bench cache | `<modelsDir>/.ullm-bench.json`, atomic, corrupt-safe, 7-day TTL |
+
+New JNI entries in M3: `benchFileRead` (`O_DIRECT` with buffered + `fadvise` fallback) and
+`benchRamBandwidth`. Both return `{"v":1,"ok":…}` and never throw. The RAM benchmark returns a
+`checksum` so a compiler that removes the `memcpy` makes the regression visible; it must be
+native because a 256 MB `ByteArray` pair exceeds ART's 384 MB heap.
+
+### 7.3 Deviations (deliberate)
+
+1. **`overheadBytes` excludes KV.** §6.4's "overhead includes KV" and its AutoFit division by
+   `kv_per_token` cannot both hold; subtracting KV twice would refuse loadable models. Overhead
+   is compute buffer + 200 MB app, KV is explicit everywhere. Both are in the plan JSON.
+2. **Resident cliff before full fit.** A file >60 % of `MemAvailable` is `LoadsButStreams` even
+   under the Off guardrail — the S0 62 %-resident → 0.2 tok/s result turned into a rule.
+3. **Sliding-window KV budgeted at full context** (per-layer window pattern not parsed yet);
+   over-reserving is the safe direction, and a warning reports it.
+4. **`head_count_kv` absent → `head_count`** (llama.cpp MHA default); otherwise KV collapses
+   to zero.
+5. **Page size from `/proc/self/auxv`,** because `Os.sysconf` is hidden SDK API (same reason
+   `posix_fadvise` lives in JNI).
+6. **Planner ubatch default 512 (spec); the validation harness loads at 256.** Both numbers are
+   logged so the difference cannot hide.
+7. **Telemetry alert not shown firing live on this phone.** At 2.4 GB available a 4.68 GB 7B is
+   `TooLarge` (resident fraction 1.92), so only an experiment-mode override would load it. S0's
+   5.54 M major faults over a few dozen tokens is O(10^5)/token, two orders past the 1,000
+   threshold; the threshold comparison itself is host-tested.

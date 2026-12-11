@@ -28,6 +28,11 @@ object NativeEngine {
         val nThreadsBatch: Int = 4,
         val mlock: Boolean = false,
         val kvType: String = "q8_0",
+        /**
+         * Route llama.cpp's own log to logcat. Used by the M3 validation run to capture the
+         * "compute buffer size" and "KV self size" lines; not enabled for normal loads.
+         */
+        val verbose: Boolean = false,
     )
 
     data class LoadResult(
@@ -81,6 +86,7 @@ object NativeEngine {
             "nThreadsBatch" to config.nThreadsBatch,
             "mlock" to config.mlock,
             "kvType" to config.kvType,
+            "verbose" to config.verbose,
         )
         val reply = Json.parse(Native.loadModel(path, configJson))
         requireOk(reply, "loadModel")

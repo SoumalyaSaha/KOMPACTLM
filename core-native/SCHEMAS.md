@@ -227,6 +227,129 @@ model loads without root (the phone cannot `drop_caches`).
 
 ## Not yet implemented
 
-`parseGgufPrefix`, `inspectLocal`, `profileDevice`, `plan`, `telemetry` are
-Kotlin (§7) and are documented next to their code. `download`/`cancelDownload`
-are Kotlin/OkHttp (M4).
+`download`/`cancelDownload` are Kotlin/OkHttp (M4).
+
+The §7 Kotlin-side calls (`parseGgufPrefix`, `inspectLocal`, `profileDevice`, `plan`,
+`telemetry`) never cross JNI. Their schemas are below so the UI and the debug harness share one
+contract.
+
+---
+
+## `inspectLocal(path): String` — implemented (M2)
+
+GGUF header plus `modelClass`, `bytesByClass`, and the derived planner inputs. See
+`GgufInspector.toJson`. `GgufInspector.fromJson` is its inverse: the planner is handed this JSON,
+not a live object, so `toJson` → `fromJson` → `plan` is the real path.
+
+```json
+{"v":1,"ok":true,"arch":"qwen2","blockCount":24,"embeddingLength":896,
+ "headCount":14,"headCountKv":[2,2,...],"keyLength":64,"valueLength":64,
+ "contextLength":32768,"expertCount":null,"expertUsedCount":null,"slidingWindow":null,
+ "tensorBytes":485452288,"tensors":[{"name":"token_embd.weight","dims":[896,151936],...}]}
+```
+
+---
+
+## `profileDevice(modelsDir, force): String` — implemented (M3)
+
+Two kinds of field, and the difference matters:
+
+* **live** — memory, free storage and topology are re-read on every call (another app can take
+  500 MB between two generations, and cores hotplug);
+* **cached** — flash and RAM bandwidth are properties of the device, measured once and cached for
+  a week in `<modelsDir>/.ullm-bench.json`. `force = true` re-measures.
+
+Every measurement degrades to a conservative default and sets `…Measured: false`, so the planner
+can say "assumed" rather than silently lying.
+
+```json
+{"v":1,"ok":true,
+ "memTotalBytes":7773442048,"memAvailableBytes":2441846784,
+ "swapTotalBytes":5905575936,"swapFreeBytes":2761371648,
+ "freeStorageBytes":16780713984,"totalStorageBytes":109730394112,
+ "modelsDir":"/storage/emulated/0/Android/data/com.universalllm.app/files/models",
+ "flashSeqMBps":991.185,"flashRandMBps":1021.44,"flashDirect":true,"flashMeasured":true,
+ "ramMBps":13046.3,"ramMeasured":true,
+ "performanceCores":4,"onlineCores":8,"maxFreqKHz":2400000,"topologyMeasured":true,
+ "abi":"arm64-v8a","socModel":"SM7435","sdkInt":36,"pageSizeBytes":4096,
+ "measuredAtEpochMs":1796958435000}
+```
+
+`flashSeqMBps` / `ramMBps` are **MB/s (×10⁶ bytes/s)**, not MiB/s and not bytes/s. The native
+`benchRamBandwidth` must read the destination after each `memcpy` or `-O3` deletes the copy and
+the benchmark reports the cost of two clock calls (measured at 1.03e10 "MB/s" before the fix; see
+HANDOFF §M3).
+
+---
+
+## `plan(infoJson, deviceJson, guardJson): String` — implemented (M3)
+
+`infoJson` is `inspectLocal` output, `deviceJson` is `profileDevice` output, `guardJson` is
+`{"preset":"Balanced"}` (or `{"customBytes":N}`). Empty/`{}` means Balanced.
+
+The planner is pure Kotlin and host-tested against synthetic GGUFs, a 24 GB phone and a 1 GB
+phone. Formula provenance is in `Planner`; the empirical checks are in HANDOFF §M3.
+
+```json
+{"v":1,"ok":true,"modelClass":"Dense","badge":"FullRamFit",
+ "userLabel":"Fully offloadable on RAM","splitText":"0.5 GB model — all in RAM",
+ "explanation":"0.5 GB model, 1.4 GB budget (59% of 2.3 GB available); …",
+ "warnings":[],"canLoad":true,"fitsFully":true,"isExperiment":false,
+ "guardrail":"Balanced","budgetBytes":1465108070,"memAvailableBytes":2441846784,
+ "fileBytes":491400032,"weightsBytes":485452288,"fixedBytes":269315584,
+ "layerBytes":216136704,"hotBytes":288450560,
+ "kvType":"q8_0","kvPerTokenBytes":6528.0,"kvBytes":213909504,
+ "overheadBytes":532676608,"overheadProvenance":"Estimated",
+ "computeBufferBytes":322961408,"appOverheadBytes":209715200,
+ "autoFitCtx":32768,"minCtx":512,"ctxTrain":32768,"slidingWindow":null,
+ "minWorkingBytes":824469504,"streamedBytesPerToken":0.0,
+ "activeBytesPerToken":4.85452288E8,"estTokPerSec":26.87,
+ "estTokPerSecProvenance":"Estimated","flashMBps":991.185,"ramMBps":13046.3,
+ "residentFraction":0.2012}
+```
+
+### Decisions that the schema encodes
+
+* **`overheadBytes` excludes KV.** §6.4 says overhead is "compute buffer + KV + app", but AutoFit
+  then divides `(budget − hot − overhead)` by `kv_per_token`, which would subtract KV twice. So
+  `overheadBytes = computeBufferBytes + appOverheadBytes` and KV is added explicitly everywhere
+  (`minWorkingBytes`, AutoFit, badges). Both numbers are in the payload, so the choice is visible.
+* **`kvBytes` is the figure to trust**, `kvPerTokenBytes × ctx`; they differ only if a future
+  sliding-window implementation caps windowed layers.
+* **The resident cliff outranks "it fits".** A file above 60 % of `MemAvailable` is
+  `LoadsButStreams` even if the Off guardrail would make it resident, because one background app
+  is enough to get it killed.
+* **Sliding windows do not shrink the estimate yet.** llama.cpp allocates per-layer caches for
+  SWA models, but the GGUF's per-layer pattern is not parsed, so KV is budgeted at full size (the
+  safe direction: over-reserving blocks a model, under-reserving OOMs). The window is reported in
+  `slidingWindow` and a warning explains the over-reservation.
+* **`estTokPerSecProvenance` is always `Estimated`.** Even with measured bandwidth it is a
+  projection, not a measurement.
+
+---
+
+## `telemetry(): String` — implemented (M3)
+
+A 500 ms loop (`TelemetrySampler.SAMPLE_INTERVAL_MS`) over `/proc`, non-blocking, no JNI. Callers
+pass the engine's cumulative `tokensGenerated`; the sampler computes the deltas.
+
+```json
+{"v":1,"ok":true,"tsMs":1796958435870,"uptimeMs":1037,
+ "memTotalBytes":7773442048,"memAvailableBytes":2190209024,"modelFileBytes":491400032,
+ "rssBytes":846204928,"rssAnonBytes":384446464,"rssFileBytes":445534208,
+ "minflt":235330,"majflt":48,"minfltDelta":1166,"majfltDelta":21,
+ "readBytes":610865152,"readBytesDelta":0,"readMBps":0.0,
+ "cpuPercent":364.5,"decodeTokPerSec":21.2,"tokensDelta":22,
+ "majfltPerToken":0.9545,"streamingFromFlash":false}
+```
+
+* `RssAnon`/`RssFile` are split because `RssFile` is mmap'd page cache and reclaimable; a total
+  RSS number would make an mmap'd model look expensive when it is not (and vice versa).
+* `streamingFromFlash` is the §6.7 alert: `majfltDelta > 1000 × tokensDelta`. On a fully-resident
+  0.5B it is `false` with under 1 fault/token; a streamed 7B is expected to trip it.
+* `/proc/self/io` is readable in-app on the test phone (verified), so `readBytes` is real and not
+  a fallback.
+* CPU % uses `USER_HZ = 100` (Linux `USER_HZ` is 100 regardless of `CONFIG_HZ`) and is capped at
+  100 % × online processors.
+* Counter resets (process restart) are clamped to zero deltas instead of plotting a negative
+  spike.
