@@ -227,3 +227,50 @@ native because a 256 MB `ByteArray` pair exceeds ART's 384 MB heap.
    `TooLarge` (resident fraction 1.92), so only an experiment-mode override would load it. S0's
    5.54 M major faults over a few dozen tokens is O(10^5)/token, two orders past the 1,000
    threshold; the threshold comparison itself is host-tested.
+---
+
+## 8. M4 pins and evidence (HF networking, downloads, library)
+
+| Component | Pin | Where |
+|---|---|---|
+| OkHttp | **4.12.0** | `android-app/app/build.gradle.kts` (`implementation`) |
+| OkHttp MockWebServer | **4.12.0** | `testImplementation` (host tests only) |
+| kotlinx-coroutines | **1.10.2** | `implementation` |
+| kotlinx-coroutines-test | **1.10.2** | `testImplementation` |
+| Compile/link impact | OkHttp 4.12 needs API 21+; `Files.move(ATOMIC_MOVE)` needs API 26+; `minSdk 28` already covers both | no bump |
+
+**HF identity rule, re-verified for M4:** the `resolve/main` ETag is not the content hash. The
+tree API's `lfs.oid` is. Downloads verify SHA-256 against `lfs.oid` before the atomic rename;
+files without `lfs.oid` are marked unverified rather than trusted.
+
+**End-to-end on the test phone** (debug build, internal `filesDir/models`), 2026-12-11:
+
+| Step | Result |
+|---|---|
+| Search `smollm2` (limit 5) | 5 rows in ~0.7 s; 169,095 / 24 stars on the chosen repo |
+| Detail, 24 GGUF files, 6 peeked (3 parallel, suffix Range) | **5.2 s cold**, down from 17.8 s before the peek fix; second open hit the header cache with 0 network |
+| Recommended quant | `Q4_K_M` (105,454,432 B), `rec=true` |
+| Download `Q2_K` (88,202,080 B) | 9.9-20.4 MiB/s, ~6 s transfer |
+| SHA-256 on disk | `741ad12b64088fedc17c33aacb22e48be1972ef36a39f03666dd68bd15614fb9` = `lfs.oid` |
+| Network disabled mid-transfer | aborted at 22,885,253 B; `.part` = 22,885,253 B; failure event reported 22,885,253 B (25.9 %) |
+| Resume after re-enabling | `Range: bytes=22885253-` equivalent on device: first progress event = 22,885,253 B, then 100 %, hash re-verified, `.part` removed |
+| Load the downloaded file | 159 ms load, 50.0 tok/s decode (32 tokens), eject 23 ms, archived 88,202,080 B |
+
+**Measured limits and deviations (deliberate):**
+
+1. **`GgufFile.badge` is nullable** (the spec declares it non-null). A badge is a plan for *this*
+   device and needs the remote header. The detail call peeks at most 6 model groups / 16 HTTP
+   requests; the rest carry `badge = null` ("not inspected") instead of a size-only guess.
+2. **The search endpoint returns no `cardData`, even with `full=true`** (checked live). Rows
+   therefore fall back to a tag-derived subtitle such as "Text generation · Chat"; the repo
+   detail call still reads the real card description.
+3. **Peek windows are appended, not re-fetched.** A 135M model's header is ~1.79 MB, so a 1 MiB
+   first window needs one suffix request. Re-fetching from byte 0 (the first implementation)
+   transferred 3 MiB per file and made the detail call take 17.8 s.
+4. **Peek requests run 3 at a time** with a shared 16-request budget; order is preserved so the
+   recommended quant is always planned first.
+5. **Downloads go to internal `filesDir/models`** (M4 decision; the external app dir remains for
+   dev/import). No storage permission is needed.
+6. **A failed shard keeps finished shards and the current `.part`.** Progress events carry the
+   partial byte count (the first version reported 0 after a real 22 MB abort; fixed and tested).
+

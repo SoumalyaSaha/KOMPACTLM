@@ -81,7 +81,7 @@ class EngineJsonTest {
         val typed = Planner.plan(info, device, Guardrail.balanced)
 
         val json = Json.parse(
-            Engine.plan(
+            EngineFacade.plan(
                 infoJson = GgufInspector.toJson(info),
                 deviceJson = deviceJson(6L * gib),
                 guardJson = """{"preset":"Balanced"}""",
@@ -104,7 +104,7 @@ class EngineJsonTest {
     fun planWithEmptyGuardJsonUsesBalanced() {
         val info = Fixtures.qwen05b()
         val plan = Json.parse(
-            Engine.plan(
+            EngineFacade.plan(
                 GgufInspector.toJson(info),
                 deviceJson(6L * gib),
                 "",
@@ -115,14 +115,14 @@ class EngineJsonTest {
 
     @Test
     fun planReturnsAnErrorObjectInsteadOfThrowing() {
-        val plan = Json.parse(Engine.plan("{}", "{}", "{}"))
+        val plan = Json.parse(EngineFacade.plan("{}", "{}", "{}"))
         assertFalse(plan.bool("ok"))
         assertTrue(plan.str("error").contains("plan"))
     }
 
     @Test
     fun inspectLocalErrorIsJsonNotAnException() {
-        val reply = Json.parse(Engine.inspectLocal("Z:\\does\\not\\exist.gguf"))
+        val reply = Json.parse(EngineFacade.inspectLocal("Z:\\does\\not\\exist.gguf"))
         assertFalse(reply.bool("ok"))
         assertTrue(reply.str("error").isNotEmpty())
     }

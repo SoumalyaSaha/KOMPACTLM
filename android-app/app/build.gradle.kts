@@ -75,6 +75,13 @@ kotlin {
 
 dependencies {
     // No AndroidX, no Compose in the engine module. The UI track owns those.
+    // OkHttp is the spec's net layer (§8); coroutines are needed because the §7 contract
+    // returns Flow, and to keep network/IO off the caller's thread.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+
     testImplementation("junit:junit:4.13.2")
     testImplementation(kotlin("test"))
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
 }

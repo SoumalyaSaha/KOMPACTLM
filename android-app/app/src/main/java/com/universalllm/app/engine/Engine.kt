@@ -14,7 +14,7 @@ import java.io.File
  * render an error string instead of crashing. The heavy typed work stays in
  * [GgufInspector], [Profiler] and [Planner]; this object only adapts types to strings.
  */
-object Engine {
+object EngineFacade {
 
     /** §7 `inspectLocal(path)`: GGUF header as JSON, shard totals included. */
     fun inspectLocal(path: String): String = try {

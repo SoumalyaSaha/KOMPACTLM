@@ -353,3 +353,97 @@ pass the engine's cumulative `tokensGenerated`; the sampler computes the deltas.
   100 % × online processors.
 * Counter resets (process restart) are clamped to zero deltas instead of plotting a negative
   spike.
+
+---
+
+## Explore / downloads / library: Kotlin contracts - implemented (M4)
+
+These are Kotlin types, not JNI JSON. They are the engine side of §12B and the only shapes the
+UI track should code against (`FakeEngine` uses the same names).
+
+```kotlin
+typealias Badge = FitBadge        // FullRamFit, PartialOffload, HeavyOffload, LoadsButStreams, TooLarge
+
+data class ModelSummary(repoId, name, description, downloads: Long, stars: Int,
+                        updatedAgo: String, staffPick: Boolean)
+
+data class GgufFile(name, quant, sizeBytes: Long,
+                    badge: Badge?,          // null = header not inspected yet
+                    recommended: Boolean,
+                    ramPinnedBytes: Long,   // planner hot_bytes
+                    flashStreamedBytes: Long, // weightsBytes - hotBytes
+                    sha256: String?,        // lfs.oid, null for non-LFS files (unverified)
+                    shardCount: Int)
+
+data class ModelDetail(summary, files: List<GgufFile>, parameters, architecture,
+                       formats: List<String>, capabilities: List<String>, readme: String)
+
+data class LocalModel(name, path, sizeBytes: Long, quant, format, lastUsedAgo)
+
+data class DownloadProgress(repoId, file, bytesDownloaded: Long, totalBytes: Long,
+                            bytesPerSecond: Double, filesDone: Int, filesTotal: Int,
+                            state: DownloadState, sha256: String?, error: String?)
+// percent and verified are derived properties.
+```
+
+### `searchModels(query): List<ModelSummary>`- equivalent
+
+`GET /api/models?search=<q>&filter=gguf&sort=downloads&direction=-1&limit=<n>&full=true`.
+
+* The search endpoint returns **no `cardData`** (verified live, even with `full=true`), so
+  `description` falls back to a capability subtitle derived from tags, e.g.
+  `"Text generation · Chat"`, or `"GGUF model"` when there is nothing to say.
+* `updatedAgo` is `"2 years ago"` / `"unknown"` from `lastModified`; clock skew clamps to
+  `"just now"`.
+
+### `modelDetail(repoId): ModelDetail`- equivalent
+
+1. `/api/models/{id}` for card metadata, `/api/models/{id}/tree/main?recursive=true` for files
+   and `lfs.oid`, `/raw/main/README.md` for the README.
+2. GGUF files are grouped so `-0000N-of-0000M` shards appear as one row (first shard as `name`,
+   sum of shard sizes as `sizeBytes`).
+3. Fit badges are computed **before** download by range-peeking each GGUF header and running
+   `Planner.plan` against the current device profile.
+
+**Peek budget (deliberate deviation).** At most `maxPeekGroups = 6` model options and
+`maxPeekRequests = 16` HTTP calls per detail call; the recommended quant is planned first,
+then the smallest files. Requests run 3 at a time. Any file not inspected keeps
+`badge = null`, `ramPinnedBytes = 0`, `flashStreamedBytes = 0` - the UI should render "not
+checked", not a verdict. A split set is peeked shard by shard and merged, because each shard's
+header lists only its own tensors.
+
+Headers are cached by `lfs.oid` (content hash), so reopening a detail panel makes no network
+calls. The first window is 1 MiB; a header that needs more (a 135M model's is ~1.79 MB)
+fetches only the missing suffix, never byte 0 again.
+
+### `downloadModel(repoId, file): Flow<DownloadProgress>`
+
+* Chooses the whole shard set from the tree, downloads shards **sequentially** into
+  `<name>.gguf.part`, `Range`-resumes from the part's length, and verifies SHA-256 against
+  `lfs.oid` **before** an atomic rename.
+* If the server ignores `Range` (200) the part restarts; a `416` means the part is already
+  complete and only verification runs. A hash or size mismatch deletes the part.
+* Events: `Queued -> Downloading (throttled to 4/s, overall bytes across all shards) ->
+  Verifying is folded into the end of the transfer -> Done | Failed | Cancelled`.
+  `bytesDownloaded` is overall; on `Failed`/`Cancelled` it includes the current `.part` bytes.
+* A failure deliberately leaves finished shards and the `.part` in place; calling again
+  resumes instead of restarting.
+
+### `listLocalModels()` / `deleteModel(path)`
+
+`LocalModelStore` scans one directory for `*.gguf`, hides continuation shards, sizes a split
+set as the sum of its shards, and keeps only `lastUsed` in `.ullm-models.json` (atomic write,
+corrupt file ignored). Deleting the first shard deletes every shard and any `.part` sibling.
+Everything else is derived from the files on disk, so a model copied in by `adb` appears
+without a database.
+
+### Errors
+
+Networking failures surface as `HfClient.HfException` (an `IOException`):
+
+* `401`/`403`: `"This repository is gated: add a Hugging Face token in Settings (...)"`
+* `404`: `"Not found: ..."` (and `repoInfo` returns `null` instead)
+* other statuses: `"HTTP <code> for ..."`
+
+A gated repo is never retried automatically. The token, when supplied, is sent as
+`Authorization: Bearer ...`; it is not persisted by the engine.

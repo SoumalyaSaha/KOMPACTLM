@@ -650,3 +650,133 @@ internal `filesDir`, with staging and atomic rename. **M5** is the remaining eng
 integration: the public `Engine` interface implementation, `InferenceService` (foreground,
 wake-lock-free, freezer-safe), and `RealEngine` so the UI swap is one line.
 
+
+---
+
+## 8. M4 (HF Explore, resumable downloads, library) - done
+
+Contract: BUILD_SPEC §6.1, §6.4, §8, §9 and the §12B model types. Engine only; no UI screens.
+
+### 8.1 What was built
+
+| File | Role |
+|---|---|
+| `engine/contract/Models.kt` | §12B `ModelSummary`, `GgufFile`, `ModelDetail`, `LocalModel`, `DownloadProgress`/`DownloadState`, `typealias Badge = FitBadge` |
+| `engine/util/Text.kt` | quant tag from filename, shard parsing, relative time ("2 years ago") |
+| `engine/hf/HfParsing.kt` | pure parsing of search / repo / tree JSON, shard grouping, recommended quant, parameter/architecture/capability labels |
+| `engine/hf/HfClient.kt` | OkHttp search, repo info, tree, README, header peek, resumable SHA-256-verified download |
+| `engine/hf/RemoteModels.kt` | search + detail with pre-download fit badges (peek → planner), bounded and parallel |
+| `engine/hf/PeekCache.kt` | in-memory LRU + atomic on-disk header cache keyed by `lfs.oid`/size |
+| `engine/store/LocalModelStore.kt` | Library scan/list/delete, split-set aware, `lastUsed` index |
+| `engine/download/ModelDownloader.kt` | `Flow<DownloadProgress>` over a shard set, sequential shards, resume-friendly failures |
+| debug `SmokeTestReceiver` | `SMOKE_HF` (search → detail/badges → download → hash → list) |
+
+Also: `INTERNET` permission in the main manifest; OkHttp 4.12.0 and coroutines 1.10.2
+pinned (VERSIONS §8); `object Engine` renamed `EngineFacade` so the M5 `interface Engine` can
+take the name the spec uses.
+
+### 8.2 Tests
+
+**164/164 host tests pass** (120 from M1-M3 + 44 M4) and `assembleDebug`/`assembleRelease` are
+green. Release merged manifest has **0** smoke actions; debug has 10. The M4 tests are:
+
+* `QuantTest` / `RelativeTimeTest` - quant tags (`Q3_K_XL`, `Q4_0_4_8`, `IQ4_XS`, `MXFP4`,
+  split suffix), buckets, HF ISO timestamps, clock skew.
+* `HfParsingTest` - search/repo/tree shapes, short `lfs.oid` treated as unverified, shard
+  grouping and totals, recommendation order, parameter fallback, tag subtitle fallback.
+* `HfClientTest` (MockWebServer) - exact search URL, gated 401 message, peek over 200 and 206,
+  fresh download, **Range resume from `.part`**, server-ignored Range restart, 416 complete,
+  hash mismatch deletes the partial, **mid-stream disconnect keeps the partial and the retry
+  sends `Range`**.
+* `RemoteModelsTest` - badges computed from the header, recommended quant, peek budget leaves
+  `badge = null` instead of guessing, header cache removes the second open's network calls.
+* `LocalModelStoreTest` - list/delete split sets and `.part`, index survives restart, corrupt
+  index ignored.
+* `ModelDownloaderTest` - sequential shards with overall progress, unknown file fails cleanly,
+  failed shard keeps verified shards, **failure event carries the partial byte count**.
+
+### 8.3 Device evidence (realme RMX3990, debug APK)
+
+Search and detail (logcat, tag `ULLM`):
+
+```
+HF search n=5
+HF row repo=bartowski/SmolLM2-135M-Instruct-GGUF downloads=169095 stars=24
+       updated=2 years ago desc="Text generation · Chat"
+HF detail ... params=135M params arch=llama formats=[GGUF] caps=[Chat, Text generation]
+HF file name=SmolLM2-135M-Instruct-Q2_K.gguf quant=Q2_K size=88202080 badge=FullRamFit
+        ram=47902464 flash=38513664 rec=false sha=741ad12b6408
+HF file name=SmolLM2-135M-Instruct-Q4_K_M.gguf quant=Q4_K_M size=105454432 badge=FullRamFit
+        ram=52934400 flash=50734080 rec=true sha=2e8040ceae78
+HF done in 5171 ms
+```
+
+24 GGUF files; 6 were peeked within the 16-request budget, hence 6 badges and 18 honest
+`null`s. Detail took 5.2 s cold (3 parallel peeks, suffix-only Range) after the first
+implementation took 17.8 s by re-fetching the 1 MiB window (the real header is 1.79 MB).
+
+Download + independent hash (internal `filesDir/models`):
+
+```
+HF progress state=Downloading bytes=10274494/88202080 pct=11.6 speed=13.15 MiB/s
+...
+HF progress state=Done bytes=88202080/88202080 pct=100.0 files=1/1
+HF onDisk exists=true len=88202080
+       sha256=741ad12b64088fedc17c33aacb22e48be1972ef36a39f03666dd68bd15614fb9
+       sizeMatches=true
+```
+
+Resume after a real network kill (wifi + data disabled mid-transfer):
+
+```
+# before: .part left on disk
+-rw------- 22885253 SmolLM2-135M-Instruct-Q2_K.gguf.part
+# failure event (after the reporting fix; before the fix it said bytes=0)
+HF progress state=Failed bytes=22885253/88202080 pct=25.9 err=Software caused connection abort
+# after re-enabling the network, first event of the new run:
+HF progress state=Downloading bytes=22885253/88202080 pct=25.9
+...
+HF download final state=Done bytes=88202080/88202080 %=100.0
+HF onDisk sha256=741ad12b... sizeMatches=true
+```
+
+The `.part` also survived `adb install -r` (process restart), so resume is not just in-memory.
+
+The downloaded file then loaded and generated, which proves the transfer produced a real model:
+
+```
+load: 159.209 ms ctx=512 batch=256 threads=4 kvFallback=false
+generate: prompt=10 generated=32 decode=639.887 ms tokPerSec=50.0088
+eject: wasLoaded=true 23.4453 ms rss=196424 kB
+```
+
+### 8.4 Deviations / notes (also VERSIONS §8)
+
+1. **`GgufFile.badge` is nullable.** A badge needs the remote header; the detail call peeks 6
+   groups / 16 requests, and files not inspected stay `null` rather than getting a size-only
+   verdict. This is the one shape change from §12B.
+2. **Search has no `cardData`** even with `full=true` (verified live), so rows get a tag
+   subtitle ("Text generation · Chat") when the card description is absent.
+3. **Downloads are internal-only** (`filesDir/models`); the external app dir remains for
+   dev/import. No storage permission involved.
+4. **A failed transfer reports partial bytes.** The first device run exposed `bytes=0` after a
+   22 MB abort; `DownloadProgress` now includes the `.part` length on Failed/Cancelled, and a
+   host test locks that in.
+5. **Peek cache key is `lfs.oid`** (content hash), falling back to repo+path+size when a repo
+   publishes no LFS hash.
+
+### 8.5 Open items carried forward
+
+* Staff-pick list is intentionally empty (needs `UI_BRIEF.md` content); the badge field and
+  filter wiring exist and are tested with an empty set.
+* Multi-shard *remote* download is covered by host tests and shard grouping, but the phone run
+  used a single-file model. No 7B-class shard set fits the current free space (16 GB phone).
+* Real 7B streaming telemetry and the `.so` repack A/B remain open from M3/M1.
+
+---
+
+## 9. Next: M5 (public Engine, InferenceService, RealEngine)
+
+M5 is the remaining engine-track integration: the `Engine` interface implementation, the
+foreground `InferenceService` (freezer-safe, no hard wake-lock), and `RealEngine` so the UI
+swap stays one line. M4's `EngineFacade` JSON entry points are the base to wrap.

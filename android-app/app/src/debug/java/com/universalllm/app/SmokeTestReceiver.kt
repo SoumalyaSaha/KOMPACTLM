@@ -7,15 +7,22 @@ import android.os.SystemClock
 import android.util.Log
 import com.universalllm.app.engine.profiler.CpuInfo
 import com.universalllm.app.engine.profiler.Profiler
-import com.universalllm.app.engine.Engine
+import com.universalllm.app.engine.EngineFacade
 import com.universalllm.app.engine.Json
 import com.universalllm.app.engine.NativeEngine
+import com.universalllm.app.engine.contract.DownloadProgress
+import com.universalllm.app.engine.contract.DownloadState
+import com.universalllm.app.engine.download.ModelDownloader
 import com.universalllm.app.engine.gguf.Classifier
 import com.universalllm.app.engine.gguf.GgufInspector
+import com.universalllm.app.engine.hf.HfClient
+import com.universalllm.app.engine.hf.RemoteModels
 import com.universalllm.app.engine.planner.KvType
 import com.universalllm.app.engine.planner.Planner
+import com.universalllm.app.engine.store.LocalModelStore
 import com.universalllm.app.engine.telemetry.TelemetrySampler
 import java.io.File
+import kotlinx.coroutines.runBlocking
 
 /**
  * Debug-only smoke hook (BUILD_SPEC §10). Lets the engine be verified without any UI:
@@ -65,8 +72,7 @@ class SmokeTestReceiver : BroadcastReceiver() {
             }, "ullm-profile").start()
             return
         }
-        if (action == ACTION_SMOKE_PLAN) {
-            val model = intent.getStringExtra("model")
+        if (action == ACTION_SMOKE_PLAN) {            val model = intent.getStringExtra("model")
             if (model.isNullOrBlank()) {
                 Log.e(TAG, "PLAN: missing --es model")
                 return
@@ -80,6 +86,23 @@ class SmokeTestReceiver : BroadcastReceiver() {
                     Log.e(TAG, "PLAN failed: ${t.javaClass.simpleName}: ${t.message}", t)
                 }
             }, "ullm-plan").start()
+            return
+        }
+        if (action == ACTION_SMOKE_HF) {
+            val repo = intent.getStringExtra("repo")
+                ?: "bartowski/SmolLM2-135M-Instruct-GGUF"
+            val file = intent.getStringExtra("file")
+            val query = intent.getStringExtra("query") ?: repo.substringAfterLast('/')
+            val token = intent.getStringExtra("token")
+            val limit = intent.getIntExtra("limit", 5)
+            val skipDownload = intent.getBooleanExtra("skipDownload", false)
+            Thread({
+                try {
+                    runHf(context, repo, file, query, token, limit, skipDownload)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "HF failed: ${t.javaClass.simpleName}: ${t.message}", t)
+                }
+            }, "ullm-hf").start()
             return
         }
         if (action != ACTION_SMOKE && action != ACTION_SMOKE_CYCLE &&
@@ -286,9 +309,9 @@ class SmokeTestReceiver : BroadcastReceiver() {
         val modelsDir = context.getExternalFilesDir("models")?.absolutePath
             ?: context.filesDir.absolutePath
 
-        val infoJson = Engine.inspectLocal(model.absolutePath)
-        val deviceJson = Engine.profileDevice(modelsDir, force = true)
-        val planJson = Engine.plan(infoJson, deviceJson, """{"preset":"Balanced"}""")
+        val infoJson = EngineFacade.inspectLocal(model.absolutePath)
+        val deviceJson = EngineFacade.profileDevice(modelsDir, force = true)
+        val planJson = EngineFacade.plan(infoJson, deviceJson, """{"preset":"Balanced"}""")
         Log.i(TAG, "PLAN device=$deviceJson")
         Log.i(TAG, "PLAN plan=$planJson")
         val plan = Json.parse(planJson)
@@ -351,6 +374,128 @@ class SmokeTestReceiver : BroadcastReceiver() {
         val eject = NativeEngine.eject()
         Log.i(TAG, "PLAN eject=${eject.ms} ms ${rssLine()}")
         Log.i(TAG, "PLAN done in ${SystemClock.elapsedRealtime() - started} ms")
+    }
+
+    // ---- Hugging Face (§8) ------------------------------------------------------------------
+
+    /**
+     * §8 end-to-end: search → repo detail with pre-download fit badges (header peek) → download
+     * with SHA-256 verification → local library listing.
+     *
+     * Run it twice to exercise resume: the first run leaves `.part` files when it is interrupted
+     * (network off or process kill), the second sends `Range` and finishes. `skipDownload=true`
+     * exercises search/detail only, which is useful while the network is offline.
+     */
+    private fun runHf(
+        context: Context,
+        repo: String,
+        file: String?,
+        query: String,
+        token: String?,
+        limit: Int,
+        skipDownload: Boolean,
+    ) {
+        val started = SystemClock.elapsedRealtime()
+        val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
+        val cacheFile = File(context.cacheDir, "profile-bench.json")
+        Log.i(TAG, "HF start repo=$repo query=\"$query\" dir=$modelsDir ${memLine()}")
+
+        val client = HfClient(token = token)
+        try {
+            val device = Profiler.profile(modelsDir.absolutePath, cacheFile, force = false)
+            val remote = RemoteModels(client = client, device = { device })
+
+            val chosen = runBlocking {
+                val rows = remote.search(query, limit)
+                Log.i(TAG, "HF search n=${rows.size}")
+                rows.take(5).forEach { row ->
+                    Log.i(
+                        TAG,
+                        "HF row repo=${row.repoId} downloads=${row.downloads} stars=${row.stars} " +
+                            "updated=${row.updatedAgo} desc=\"${row.description.take(100)}\"",
+                    )
+                }
+
+                val detail = remote.detail(repo)
+                Log.i(
+                    TAG,
+                    "HF detail repo=${detail.summary.repoId} downloads=${detail.summary.downloads} " +
+                        "params=${detail.parameters} arch=${detail.architecture} " +
+                        "formats=${detail.formats} caps=${detail.capabilities} " +
+                        "readme=${detail.readme.length} chars",
+                )
+                detail.files.forEach { f ->
+                    Log.i(
+                        TAG,
+                        "HF file name=${f.name} quant=${f.quant} size=${f.sizeBytes} " +
+                            "shards=${f.shardCount} badge=${f.badge ?: "unknown"} " +
+                            "ram=${f.ramPinnedBytes} flash=${f.flashStreamedBytes} " +
+                            "rec=${f.recommended} sha=${f.sha256?.take(12) ?: "none"}",
+                    )
+                }
+                detail.files.firstOrNull { it.name == file }?.name
+                    ?: detail.files.firstOrNull { it.recommended }?.name
+                    ?: detail.files.firstOrNull()?.name
+            }
+
+            if (chosen == null) {
+                Log.e(TAG, "HF no GGUF file to download")
+                return
+            }
+            if (skipDownload) {
+                Log.i(TAG, "HF skipDownload=true chosen=$chosen")
+                return
+            }
+
+            val store = LocalModelStore(modelsDir)
+            val downloader = ModelDownloader(client, store)
+            var lastBucket = -1
+            var last: DownloadProgress? = null
+            runBlocking {
+                downloader.download(repo, chosen).collect { p ->
+                    val bucket = (p.percent / 10.0).toInt()
+                    if (p.state != DownloadState.Downloading || bucket != lastBucket) {
+                        Log.i(
+                            TAG,
+                            "HF progress state=${p.state} file=${p.file} " +
+                                "bytes=${p.bytesDownloaded}/${p.totalBytes} " +
+                                "pct=${String.format("%.1f", p.percent)} " +
+                                "speed=${String.format("%.2f", p.bytesPerSecond / 1_048_576.0)} MiB/s " +
+                                "files=${p.filesDone}/${p.filesTotal} err=${p.error ?: "-"}",
+                        )
+                        lastBucket = bucket
+                    }
+                    last = p
+                }
+            }
+
+            val final = last
+            Log.i(
+                TAG,
+                "HF download final state=${final?.state} bytes=${final?.bytesDownloaded}/" +
+                    "${final?.totalBytes} %=${final?.percent?.let { String.format("%.1f", it) }} " +
+                    "err=${final?.error ?: "-"}",
+            )
+
+            // Independent verification: hash the file as it sits on disk.
+            val onDisk = File(modelsDir, chosen.substringAfterLast('/'))
+            val actual = if (onDisk.isFile) client.sha256File(onDisk) else "-"
+            Log.i(
+                TAG,
+                "HF onDisk exists=${onDisk.isFile} name=${onDisk.name} len=${onDisk.length()} " +
+                    "sha256=$actual sizeMatches=${onDisk.length() == final?.totalBytes}",
+            )
+            store.list().forEach { model ->
+                Log.i(
+                    TAG,
+                    "HF local name=${model.name} size=${model.sizeBytes} quant=${model.quant} " +
+                        "format=${model.format} lastUsed=${model.lastUsedAgo} path=${model.path}",
+                )
+            }
+        } finally {
+            client.close()
+            Log.i(TAG, "HF done in ${SystemClock.elapsedRealtime() - started} ms ${memLine()}")
+        }
     }
 
     // ---- storage / load timing --------------------------------------------------------------
@@ -436,5 +581,6 @@ class SmokeTestReceiver : BroadcastReceiver() {
         const val ACTION_SMOKE_CANCEL = "com.universalllm.app.SMOKE_CANCEL"
         const val ACTION_SMOKE_PROFILE = "com.universalllm.app.SMOKE_PROFILE"
         const val ACTION_SMOKE_PLAN = "com.universalllm.app.SMOKE_PLAN"
+        const val ACTION_SMOKE_HF = "com.universalllm.app.SMOKE_HF"
     }
 }

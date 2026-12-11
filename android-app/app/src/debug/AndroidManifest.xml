@@ -15,6 +15,7 @@
                 <action android:name="com.universalllm.app.SMOKE_CANCEL" />
                 <action android:name="com.universalllm.app.SMOKE_PROFILE" />
                 <action android:name="com.universalllm.app.SMOKE_PLAN" />
+                <action android:name="com.universalllm.app.SMOKE_HF" />
             </intent-filter>
         </receiver>
     </application>
