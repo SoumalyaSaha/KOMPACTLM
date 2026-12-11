@@ -201,8 +201,10 @@ Still to pin in M1: AGP, Gradle, Kotlin, llama.cpp commit.
 
 ## 3. Known issues / open questions
 
-1. **Repack A/B not done** (`-nr` vs default): affects anon overhead by an unknown amount.
-   Do it in M3, not now.
+1. **Repack A/B still not done** (`-nr` vs default): it changes how much quantized weight data is
+   copied into anon memory at load (repacking), which feeds the planner's 200 MB app overhead —
+   `overheadProvenance` stays `Estimated` until it is measured. Carried to M4/M5; it does not
+   affect the KV or compute-buffer formulas, which M3 validated against llama.cpp's log.
 2. ~~`llama-cli` silence~~ — does not reproduce in the app; logging is fine.
 3. ~~No sustained/thermal run~~ — done in §5.6: 19.5 tok/s mean over 2.5 min, windows 14.7–24.1.
 4. ~~Storage-location benchmark~~ — done in §5.5: internal and external app dir are equal
