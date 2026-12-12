@@ -33,6 +33,13 @@ object NativeEngine {
          * "compute buffer size" and "KV self size" lines; not enabled for normal loads.
          */
         val verbose: Boolean = false,
+        /**
+         * v2 E1 research: false disables llama.cpp's extra buffer types (weight repacking),
+         * the `-nr/--no-repack` equivalent. Used to measure repack's anonymous-memory cost.
+         */
+        val noRepack: Boolean = false,
+        /** v2 E1 research: log every graph node name/op through cb_eval instead of running. */
+        val dumpNodes: Boolean = false,
     )
 
     data class LoadResult(
@@ -89,6 +96,8 @@ object NativeEngine {
             "mlock" to config.mlock,
             "kvType" to config.kvType,
             "verbose" to config.verbose,
+            "noRepack" to config.noRepack,
+            "dumpNodes" to config.dumpNodes,
         )
         val reply = Json.parse(Native.loadModel(path, configJson))
         requireOk(reply, "loadModel")

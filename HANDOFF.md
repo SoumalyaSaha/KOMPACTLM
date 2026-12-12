@@ -1438,3 +1438,70 @@ the Library after any such install.
 * The output-limit test used SmolLM2-135M at 4k context; larger models were not re-run after
   the debug/release reinstall (their model files had been removed from the test phone).
 * Image generation and true GPU/RAM/storage tiering remain unimplemented.
+---
+
+## 13. v2 E1 - MoE pin inspection (2026-12-12)
+
+Research branch `v2-e1`, debug build with an E1-only harness: `SMOKE` accepts
+`--ez dumpNodes true` (logs every unique graph node via `llama_context_params::cb_eval`),
+`--ez noRepack true` (`model_params.use_extra_bufts = false`), and `--ei nCtx N`;
+`SMOKE_INSPECT` dumps expert-pool vs hot-set bytes by GGML type and the tensor names of chosen
+blocks. All on RMX3990 (`e3e8175b`).
+
+### 13.1 Model
+
+`OLMoE-1B-7B-Instruct-Q4_K_M.gguf`, 4,213,513,024 B, `arch=olmoe` (supported:
+`LLM_ARCH_OLMOE`, llama-arch.cpp:83), 64 experts, top-8, 7.0B total / 1.3B active.
+
+### 13.2 Router node names in the pinned build (`1579b025`)
+
+844 unique nodes for a 15-token prefill. Per MoE layer `N`, the observed chain is:
+
+```text
+ffn_moe_logits-N    MUL_MAT     f32 ne=[64,15,1,1]
+ffn_moe_probs-N     SOFT_MAX    f32 ne=[64,15,1,1]
+ffn_moe_argsort-N   ARGSORT     i32 ne=[64,15,1,1]
+ffn_moe_topk-N      VIEW        i32 ne=[8,15,1,1]     <- selected expert ids
+ffn_moe_weights-N   GET_ROWS    f32 ne=[1,8,15,1]
+ffn_moe_gate-N      MUL_MAT_ID  f32 ne=[1024,8,15,1]
+ffn_moe_up-N        MUL_MAT_ID  f32 ne=[1024,8,15,1]
+ffn_moe_swiglu-N    GLU         f32 ne=[1024,8,15,1]
+ffn_moe_down-N      MUL_MAT_ID  f32 ne=[2048,8,15,1]
+ffn_moe_weighted-N  MUL         f32 ne=[2048,8,15,1]
+ffn_moe_out-N       ADD         f32 ne=[2048,15,1,1]
+```
+
+Match pattern for the streamer: `ffn_moe_topk-<il>` (ids) and the `ffn_moe_*_MAT_ID`
+boundary. The design's "zero router nodes matched" hard-fail does not trigger on this pin.
+
+### 13.2b Arch support for the Inkling task
+
+`inkling2_loop` is present in the pin (`LLM_ARCH_INKLING2_LOOP`, llama-arch.cpp:193), so the
+gate-zero answer is YES; no pin bump is needed. The 8.49 GB model was NOT downloaded (the
+user stopped it at 697,053,184 B and the partial was deleted).
+
+### 13.3 Repack A/B (the landmine)
+
+Protocol: fresh process, ctx 512, Q8_0 KV, FA auto, 4 threads, prompt 15 tokens, `maxTokens 1`.
+
+| Metric | repack ON (default) | repack OFF (`-nr`) | delta |
+|---|---|---|---|
+| load wall | 16,264.9 ms | 3,591.2 ms | -12.7 s |
+| RssAnon at load | 1,636,884 kB | 106,896 kB | **-1,529,988 kB (~1.46 GiB)** |
+| RssFile at load | 151,424 kB | 2,702,840 kB | +2,551,416 kB |
+| RssAnon after 1 token | 3,043,848 kB | 100,608 kB | **-2,943,240 kB (~2.81 GiB)** |
+| RssFile after 1 token | 65,212 kB | 2,493,548 kB | +2,428,336 kB |
+| major faults | 593,824 | 40,456 | -553,368 |
+| read_bytes | 7,719,002,112 | 8,001,212,416 | ~same |
+| prefill 15 tok | 3,690.6 ms | 3,665.8 ms | ~same |
+| decode 1 tok | 206.8 ms | 836.0 ms | noisy, 1 token only [U] |
+
+**Finding: repack copies the expert tensors into anonymous memory.** With repack on, anon
+grows to ~2.9 GiB for a 4.2 GiB model while file-backed pages nearly vanish - the expert pool
+becomes un-evictable anon, which kills streaming. With repack off, anon stays ~100 MB and the
+weights remain reclaimable mmap. Streaming therefore requires repack disabled, exactly as the
+design feared. Single-token decode timing is not evidence either way for the >10 % decode-cost
+question.
+
+Prefill of 15 tokens costs ~3.67 s in both: ubatch 15 already touches the whole expert pool,
+so read_bytes is ~8 GB for one prompt chunk - the prefill-union problem is real on OLMoE too.

@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -143,6 +144,8 @@ struct LoadConfig {
     bool mlock = false;
     bool verbose = false; // route llama.cpp's log to logcat (evidence, not the default)
     ggml_type kvType = GGML_TYPE_Q8_0;
+    bool noRepack = false; // v2 E1: disable weight repacking (measure its anon cost)
+    bool dumpNodes = false; // v2 E1: log graph node names via cb_eval
 };
 
 bool parseLoadConfig(const std::string & text, LoadConfig & cfg, std::string & error) {
@@ -160,6 +163,8 @@ bool parseLoadConfig(const std::string & text, LoadConfig & cfg, std::string & e
     if (const ullm::Json * v = root.get("mlock")) cfg.mlock = v->booleanOr(false);
     if (const ullm::Json * v = root.get("verbose")) cfg.verbose = v->booleanOr(false);
     if (const ullm::Json * v = root.get("kvType")) cfg.kvType = kvTypeFromString(v->str("q8_0"));
+    if (const ullm::Json * v = root.get("noRepack")) cfg.noRepack = v->booleanOr(false);
+    if (const ullm::Json * v = root.get("dumpNodes")) cfg.dumpNodes = v->booleanOr(false);
 
     cfg.nCtx = std::max(256, std::min(cfg.nCtx, 131072));
     cfg.nBatch = std::max(32, std::min(cfg.nBatch, 4096));
@@ -304,6 +309,27 @@ int trimToFit(std::vector<Message> & messages, size_t budgetTokens,
 
 // ---- KV / batch -------------------------------------------------------------------------
 
+// v2 E1: graph node dump via llama_context_params::cb_eval. Logs every node the
+// scheduler evaluates so the router/MoE node names in the pinned build can be
+// matched by pattern (and hard-failed at load if no router node matches).
+bool nodeDumpCallback(ggml_tensor * t, bool ask, void * /*user_data*/) {
+    if (ask && t != nullptr) {
+#if defined(__ANDROID__)
+        // Deduplicate: a graph re-evaluates the same node names every token.
+        static std::set<std::string> seen;
+        const std::string key = std::string(ggml_op_name(t->op)) + "|" + t->name;
+        if (seen.insert(key).second) {
+            __android_log_print(ANDROID_LOG_DEBUG, "ULLM-native",
+                                "node name=%s op=%s type=%s ne=[%lld,%lld,%lld,%lld]",
+                                t->name, ggml_op_name(t->op), ggml_type_name(t->type),
+                                (long long) t->ne[0], (long long) t->ne[1],
+                                (long long) t->ne[2], (long long) t->ne[3]);
+        }
+#endif
+    }
+    return true;
+}
+
 int decodeChunk(llama_context * ctx, const llama_token * tokens, int count,
                 int startPos, bool logitsOnLast) {
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
@@ -424,6 +450,9 @@ Java_com_universalllm_app_Native_loadModel(JNIEnv * env, jobject /*thiz*/,
 #endif
 
         llama_model_params modelParams = llama_model_default_params();
+        // v2 E1: repack A/B. Extra buffer types are llama.cpp's weight repacking; if expert
+        // tensors are repacked into anon memory, MoE streaming cannot work.
+        modelParams.use_extra_bufts = !cfg.noRepack;
         modelParams.n_gpu_layers = 0;
         modelParams.load_mode = cfg.mlock ? LLAMA_LOAD_MODE_MMAP_MLOCK : LLAMA_LOAD_MODE_MMAP;
         modelParams.check_tensors = false;
@@ -443,6 +472,10 @@ Java_com_universalllm_app_Native_loadModel(JNIEnv * env, jobject /*thiz*/,
         ctxParams.n_threads_batch = cfg.nThreadsBatch;
         ctxParams.type_k = cfg.kvType;
         ctxParams.type_v = cfg.kvType;
+        if (cfg.dumpNodes) {
+            ctxParams.cb_eval = nodeDumpCallback;
+            ctxParams.cb_eval_user_data = nullptr;
+        }
         ctxParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
 
         bool kvFallback = false;

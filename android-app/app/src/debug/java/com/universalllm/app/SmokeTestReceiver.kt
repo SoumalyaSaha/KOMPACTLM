@@ -134,6 +134,31 @@ class SmokeTestReceiver : BroadcastReceiver() {
             }, "ullm-telemetry").start()
             return
         }
+        if (action == ACTION_SMOKE_INSPECT) {
+            val model = intent.getStringExtra("model")
+            if (model.isNullOrBlank()) { Log.e(TAG, "INSPECT: missing --es model"); return }
+            Thread({
+                try {
+                    val file = resolveModel(context, model)
+                    val info = GgufInspector.inspectFile(file.absolutePath)
+                    fun tn(t: Int) = GgmlTypeNames[t] ?: "type$t"
+                    val exps = info.tensors.filter { it.name.contains("_exps") }
+                    val rest = info.tensors.filter { !it.name.contains("_exps") }
+                    Log.i(TAG, "INSPECT arch=${info.arch} tensors=${info.tensors.size} bytes=${info.tensors.sumOf { it.size }}")
+                    Log.i(TAG, "INSPECT expertPool bytes=${exps.sumOf { it.size }} tensors=${exps.size} " +
+                        "byType=" + exps.groupBy { tn(it.type) }.mapValues { e -> e.value.sumOf { it.size } })
+                    Log.i(TAG, "INSPECT hotSet bytes=${rest.sumOf { it.size }} tensors=${rest.size} " +
+                        "byType=" + rest.groupBy { tn(it.type) }.mapValues { e -> e.value.sumOf { it.size } })
+                    for (blk in 6..17) {
+                        val names = info.tensors.map { it.name }.filter { it.startsWith("blk.$blk.") }
+                        Log.i(TAG, "INSPECT blk.$blk n=${names.size} names=${names.joinToString(",")}")
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "INSPECT failed: ${t.javaClass.simpleName}: ${t.message}", t)
+                }
+            }, "ullm-inspect").start()
+            return
+        }
         if (action == ACTION_SMOKE_EJECT) {
             // Sends the notification EJECT intent from inside the app process. Release
             // notifications hold exactly this PendingIntent; the shell cannot start a
@@ -210,7 +235,12 @@ class SmokeTestReceiver : BroadcastReceiver() {
         Thread({
             try {
                 when (action) {
-                    ACTION_SMOKE -> runSmoke(context, model, prompt, maxTokens)
+                    ACTION_SMOKE -> runSmoke(
+                        context, model, prompt, maxTokens,
+                        noRepack = intent.getBooleanExtra("noRepack", false),
+                        dumpNodes = intent.getBooleanExtra("dumpNodes", false),
+                        nCtx = intent.getIntExtra("nCtx", 512),
+                    )
                     ACTION_SMOKE_CYCLE -> runCycle(context, model, cycles)
                     ACTION_SMOKE_SUSTAIN -> runSustain(context, model, seconds)
                     else -> runLoadTiming(context, model, runs)
@@ -242,7 +272,15 @@ class SmokeTestReceiver : BroadcastReceiver() {
         throw GgufInspector.InspectException("cannot read model at $path")
     }
 
-    private fun runSmoke(context: Context, path: String, prompt: String, maxTokens: Int) {
+    private fun runSmoke(
+        context: Context,
+        path: String,
+        prompt: String,
+        maxTokens: Int,
+        noRepack: Boolean = false,
+        dumpNodes: Boolean = false,
+        nCtx: Int = 512,
+    ) {
         val started = SystemClock.elapsedRealtime()
         val model = resolveModel(context, path)
         Log.i(TAG, "SMOKE start model=${model.absolutePath} prompt=\"$prompt\" maxTokens=$maxTokens")
@@ -266,11 +304,13 @@ class SmokeTestReceiver : BroadcastReceiver() {
         val load = NativeEngine.load(
             model.absolutePath,
             NativeEngine.Config(
-                nCtx = 512,
+                nCtx = nCtx,
                 nBatch = 256,
                 nThreads = threads,
                 nThreadsBatch = threads,
                 kvType = "q8_0",
+                noRepack = noRepack,
+                dumpNodes = dumpNodes,
             ),
         )
         Log.i(TAG, "load: ${load.loadMs} ms ctx=${load.ctx} batch=${load.nBatch} " +
@@ -797,6 +837,7 @@ class SmokeTestReceiver : BroadcastReceiver() {
         val rest = File("/proc/self/stat").readText()
             .substringAfter(") ").split(' ')
         "rss=${pick("VmRSS")} kB hwm=${pick("VmHWM")} kB " +
+            "anon=${pick("RssAnon")} kB file=${pick("RssFile")} kB " +
             "majflt=${rest.getOrNull(9)} minflt=${rest.getOrNull(7)}"
     }.getOrDefault("rss=?")
 
@@ -825,6 +866,15 @@ class SmokeTestReceiver : BroadcastReceiver() {
         const val ACTION_SMOKE_HF = "com.universalllm.app.SMOKE_HF"
         const val ACTION_SMOKE_ENGINE = "com.universalllm.app.SMOKE_ENGINE"
         const val ACTION_SMOKE_EJECT = "com.universalllm.app.SMOKE_EJECT"
+const val ACTION_SMOKE_INSPECT = "com.universalllm.app.SMOKE_INSPECT"
+
+/** GGML type ids -> names for the debug inspect dump (only the ones common in GGUFs). */
+private val GgmlTypeNames = mapOf(
+    0 to "F32", 1 to "F16", 2 to "Q4_0", 3 to "Q4_1", 6 to "Q5_0", 7 to "Q5_1", 8 to "Q8_0",
+    10 to "Q2_K", 11 to "Q3_K", 12 to "Q4_K", 13 to "Q5_K", 14 to "Q6_K",
+    16 to "IQ2_XXS", 17 to "IQ2_XS", 18 to "IQ3_XXS", 19 to "IQ1_S", 20 to "IQ4_NL",
+    21 to "IQ3_S", 22 to "IQ2_S", 23 to "IQ4_XS", 29 to "IQ1_M", 30 to "BF16", 34 to "MXFP4",
+)
         const val ACTION_SMOKE_TELEMETRY = "com.universalllm.app.SMOKE_TELEMETRY"
 const val ACTION_SMOKE_CANCEL_TEST = "com.universalllm.app.SMOKE_CANCEL_TEST"
     }
