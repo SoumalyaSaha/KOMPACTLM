@@ -87,6 +87,20 @@ That is 0.12x CPU on prefill and 0.42x on decode. Per the spike's own rule (comm
 on a clear margin), **the GPU path is not adopted**: Turnip buys compatibility, not
 speed, on this device. Work is kept on `experiment/vulkan-gpu` only.
 
+**Decision record (2026-12-12).** CPU stays the product path; the GPU is shelved and the
+branch is kept because Turnip proved *correctness* (quantised shaders compile and run) even
+though it did not prove speed. The v2 report predicted a 2-4x GPU win on **prefill**; the
+measured value is 0.12x, so that prediction was wrong - it assumed prefill is compute-bound
+at these batch sizes, which this driver and shared-memory system do not bear out. Decode
+(7.09 tok/s) landed inside the predicted 6-12 tok/s band. Flash attention was disabled in
+the measured build; even doubling prefill with FA leaves it at a quarter of CPU, so the
+conclusion does not depend on that caveat.
+
+**Instrumentation consequence.** Android 16 denies `/proc/pressure/memory` (and
+`/proc/vmstat`) to app UIDs, so the report's freeze-instrumentation plan, which assumed PSI
+was readable, cannot be built as written. The app records `psiMemoryReadable=false` instead
+of misleading zeroes, and the MemAvailable-delta proxy plus frame times is the replacement.
+
 ## Why OpenCL was tried, and what happened
 
 Qualcomm's OpenCL 3.0 driver (`/vendor/lib64/libOpenCL.so`, listed in
