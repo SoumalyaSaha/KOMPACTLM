@@ -36,6 +36,19 @@ android {
                 // RelWithDebInfo would add -g and keep -O2; the CMakeLists forces
                 // -O3 for Debug as required by BUILD_SPEC §4.
                 arguments += listOf("-DLLAMA_CURL=OFF")
+
+                // Experiment-only, machine-local prerequisites. Set these in the environment
+                // (see VULKAN_EXPERIMENT.md) instead of hardcoding paths in the repo.
+                // VULKAN_HEADERS_INCLUDE is consumed via CPATH; this is only the CMake package.
+                System.getenv("SPIRV_HEADERS_DIR")?.takeIf { it.isNotBlank() }?.let {
+                    arguments += "-DSPIRV-Headers_DIR=$it"
+                }
+                System.getenv("SPIRV_HEADERS_PREFIX")?.takeIf { it.isNotBlank() }?.let {
+                    arguments += "-DCMAKE_PREFIX_PATH=$it"
+                }
+                System.getenv("CMAKE_MAKE_PROGRAM")?.takeIf { it.isNotBlank() }?.let {
+                    arguments += "-DCMAKE_MAKE_PROGRAM=$it"
+                }
             }
         }
     }

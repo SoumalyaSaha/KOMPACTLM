@@ -30,26 +30,35 @@ memory pressure / watchdog
 
 `GenerationStats.tokPerSec` currently means **decode** rate. It doesn't show prefill speed. Vulkan may speed prefill + decode if supported, but no speedup is promised; `n_gpu_layers=-1` is full-offload experimentation, not tuned memory-safe selection. Start with `n_gpu_layers=1`, `4`, `16`, all; tune `n_batch`, `n_ubatch`, `nCtx`, KV, quantization; find per-model/device winner. Small models + CPU can be faster.
 
-## Current environment attempt (not a test result)
+## Build attempt: now builds, crashes at model load (2026-12-12)
 
-Found:
+**Build got past the host-toolchain problem.** Installed WinLibs MinGW-w64 (UCRT)
+16.2.0 via `winget`; put MinGW `bin` and NDK `glslc` on `PATH`; cloned current
+Khronos Vulkan-Headers and put its `include` on `CPATH` (NDK 29 has `vulkan.h`
+but not the C++ `vulkan.hpp`); supplied a `SPIRV-HeadersConfig.cmake` via
+`SPIRV_HEADERS_DIR`/`SPIRV_HEADERS_PREFIX` (also set `CMAKE_MAKE_PROGRAM` to the
+SDK ninja). `vulkan-shaders-gen.exe` built and the arm64 `libuniversal_llm.so`
+linked. **No source workaround for the shader compiler remains.**
+
+**Runtime fails on the test phone (realme RMX3990, Adreno 710, Android 16), even
+with `n_gpu_layers=1`:**
 
 ```text
-Android NDK 29.0.14206865
-Vulkan header + libvulkan (arm64)
-NDK `glslc`  (shaderc v2022.3, ndk-r28b)
-SPIRV-Headers source checkout
+llama_prepare_model_devices: using device Vulkan0 (Adreno (TM) 710) - 7669 MiB free
+load_tensors: loading model tensors... (load_mode = mmap)
+Fatal signal 11 (SIGSEGV), fault addr 0x0, in DefaultDispatch
+  #01 vk::Device::getBufferAddress<vk::detail::DispatchLoaderDynamic, true>
+  #02 ggml_vk_create_buffer_device            ggml-vulkan-buffers.cpp:229
+  #03 ggml_vk_init_iq_grids
+  #05 ggml_backend_vk_host_buffer_type
+  #06 llama_model_base::load_tensors
 ```
 
-Missing:
-
-```text
-host C++ compiler: cl / gcc / clang / clang-cl / MSVC Build Tools
-host libraries for compiler ABI checks + linking (kernel32, msvcrt, ...)
-built nested `vulkan-shaders-gen` host executable
-```
-
-Supplied temp `SPIRV-Headers`, `CMAKE_PREFIX_PATH`, `CMAKE_MAKE_PROGRAM`, `SPIRV-Headers_DIR`, and `CMAKE_MAKE_PROGRAM`; got past `SPIRV-Headers`. **Nested `vulkan-shaders-gen` then failed because Android cross-compile state leaked into a Windows host project** (`-lkernel32`, `-lmsvcrt`, `-lmingw*`, etc not found); Android NDK clang cannot satisfy it. No scratch CMake edits are part of this branch.
+The dynamic Vulkan dispatch entry for `vkGetBufferDeviceAddress` is null on this
+driver/build, so the indirect call faults. This is a backend/driver compatibility
+failure, not an offload-tuning issue. **No Vulkan speed or correctness benchmark
+exists, and this branch must not be merged.** Reproduce with the same environment
+variables; the host paths are machine-local and are not committed.
 
 ## Build on a Vulkan-ready machine
 
