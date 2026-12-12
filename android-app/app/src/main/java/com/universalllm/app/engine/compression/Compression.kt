@@ -174,6 +174,7 @@ class DeterministicContextCompressor(
         val termCounts: IntArray,
         val shingles: LongArray,
         val anchors: Set<String>,
+        val entityCount: Int,
         val sourceTurnIds: List<Long>,
         var supersededBy: Long = 0L,
         val score: Double = 0.0,
@@ -198,6 +199,10 @@ class DeterministicContextCompressor(
 
     /** Test/debug only: per-candidate outcome of the last selection (no conversation text). */
     var lastSelectionDebug: List<String> = emptyList()
+        private set
+
+    /** Test/debug only: per-stage timings in ms for the last maybeCompress call. */
+    var lastStageMs: Map<String, Long> = emptyMap()
         private set
 
     override suspend fun indexTurn(turn: ChatTurn) {
@@ -280,14 +285,20 @@ class DeterministicContextCompressor(
         val excluded = pool.size - capped.size
 
         // ---- scoring, supersession, sections ---------------------------------------------
+        val stage = LinkedHashMap<String, Long>()
         val selectStart = System.nanoTime()
+        var mark = System.nanoTime()
         val scored = scoreAll(capped, request.newUserTurn.id)
+        stage["score"] = (System.nanoTime() - mark) / 1_000_000; mark = System.nanoTime()
         val supersededCount = applySupersession(scored)
+        stage["supersede"] = (System.nanoTime() - mark) / 1_000_000; mark = System.nanoTime()
         val withSections = scored.map { assignSection(it) }
+        stage["sections"] = (System.nanoTime() - mark) / 1_000_000; mark = System.nanoTime()
         val survivors = withSections.filter { it.supersededBy == 0L }
 
         // ---- dedup + greedy selection (4.7, 5) -------------------------------------------
         val (selected, duplicates) = select(survivors, cfg.memoryTokenBudget)
+        stage["select"] = (System.nanoTime() - mark) / 1_000_000; mark = System.nanoTime()
         val selectionMs = (System.nanoTime() - selectStart) / 1_000_000
         val selectedIds = selected.map { it.id }.toHashSet()
         lastSelectionDebug = withSections.sortedBy { it.id }.map {
@@ -308,6 +319,8 @@ class DeterministicContextCompressor(
             }
             keep = keep.dropLast(1) // selection order is density order: drop the weakest
         }
+        stage["render"] = (System.nanoTime() - mark) / 1_000_000
+        lastStageMs = stage
         if (range != null) evictedRanges.add(range)
         retainedFrom = retained.firstOrNull()?.id
         block = rendered
@@ -466,6 +479,7 @@ class DeterministicContextCompressor(
             termCounts = IntArray(unique.size) { counts[unique[it]] ?: 0 },
             shingles = shingles(terms),
             anchors = anchors(text),
+            entityCount = entityCount(text),
             sourceTurnIds = listOf(turn.id),
         )
     }
@@ -559,13 +573,25 @@ class DeterministicContextCompressor(
     }
 
     private fun scoreAll(pool: List<Candidate>, currentTurnId: Long): MutableList<Candidate> {
-        val maxTfidf = pool.maxOfOrNull { tfidf(it) } ?: 0.0
-        return pool.map { c ->
-            val normalised = if (maxTfidf > 0.0) tfidf(c) / maxTfidf else 0.0
+        // idf is constant for a given (N, df) - cache it once instead of one ln() per term
+        // per candidate, and evaluate tfidf exactly once per candidate.
+        val idfCache = DoubleArray(docFreq.size) { idf(it) }
+        fun tfidfFast(c: Candidate): Double {
+            if (c.termIds.isEmpty()) return 0.0
+            var sum = 0.0
+            for (i in c.termIds.indices) {
+                sum += (1.0 + ln(c.termCounts[i].toDouble())) * idfCache.getOrElse(c.termIds[i]) { 1.0 }
+            }
+            return sum / sqrt(max(1, c.termIds.size).toDouble())
+        }
+        val raw = DoubleArray(pool.size) { tfidfFast(pool[it]) }
+        val maxTfidf = raw.maxOrNull() ?: 0.0
+        return pool.mapIndexed { i, c ->
+            val normalised = if (maxTfidf > 0.0) raw[i] / maxTfidf else 0.0
             val cue = cueWeight(c)
             val role = if (c.role == Role.USER) 0.55 else 0.0
             val hard = hardWeight(c)
-            val entity = 0.08 * min(5, entityCount(c.text))
+            val entity = 0.08 * min(5, c.entityCount)
             val recency = 0.35 * exp(-max(0.0, (currentTurnId - c.turnId).toDouble()) / 64.0)
             val length = 0.012 * max(0, c.tokens - 32)
             val verbose = if (c.role == Role.ASSISTANT && c.tokens > 48 && c.hard.isEmpty()) 0.25 else 0.0
@@ -574,9 +600,10 @@ class DeterministicContextCompressor(
     }
 
     private fun cueWeight(c: Candidate): Double {
-        val weights = c.cueSets.map { it.weight }.sortedDescending()
-        if (weights.isEmpty()) return 0.0
-        return weights[0] + 0.15 * min(3, weights.size - 1)
+        if (c.cueSets.isEmpty()) return 0.0
+        var first = 0.0
+        for (set in c.cueSets) if (set.weight > first) first = set.weight
+        return first + 0.15 * min(3, c.cueSets.size - 1)
     }
 
     private fun hardWeight(c: Candidate): Double {

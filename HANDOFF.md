@@ -1654,3 +1654,21 @@ Re-measured on RMX3990 (same 600-turn harness): `p50=96 ms p95=146 ms`
 diagnosis was wrong. The remaining cost scales with the capped candidate pool (~2,000 units at
 this conversation length) and needs a real profile before touching the 5 ms gate. Per the
 project rule, the gate is revisited with data only after that profile, not moved in advance.
+
+### 14.3 Latency profile and scoring fix (2026-12-12)
+
+Per-stage `nanoTime` split (600 turns, warm, 15 runs) before the fix:
+`{score=65, supersede=16, sections=1, select=5, render=9}` ms -> **scoring was dominant**
+(the O(n^2) supersession hypothesis was wrong). Scoring did one `ln()` per term per candidate
+twice (max pass + map pass) plus a per-candidate list sort and a regex entity count.
+
+Fix: idf cached once per call, tfidf evaluated once per candidate, cue max without allocation,
+entity count precomputed at index time. After:
+
+```text
+COMPRESS p50=49 ms p95=62 ms all=[35,37,43,45,47,48,48,49,51,51,52,53,54,58,62]
+lastStages={score=6, supersede=16, sections=6, select=9, render=11}
+```
+
+p50 97 -> 49, p95 146 -> 62. 192/192 host tests green. No single stage dominates any more;
+the gate decision (>5 ms) is now a policy question to settle with this data, not a profiling gap.

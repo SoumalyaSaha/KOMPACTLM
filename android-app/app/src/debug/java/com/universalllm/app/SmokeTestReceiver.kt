@@ -160,6 +160,7 @@ class SmokeTestReceiver : BroadcastReceiver() {
                     }
                     val times = ArrayList<Long>()
                     var projected = 0
+                    var lastStages: Map<String, Long> = emptyMap()
                     runBlocking {
                         repeat(15) {
                             val c = DeterministicContextCompressor()
@@ -172,12 +173,13 @@ class SmokeTestReceiver : BroadcastReceiver() {
                                 ),
                             )
                             times.add((System.nanoTime() - started) / 1_000_000)
+                            lastStages = c.lastStageMs
                             if (r is CompressionResult.Compressed) projected = r.block.renderedTokens
                         }
                     }
                     times.sort()
                     Log.i(TAG, "COMPRESS p50=${times[times.size / 2]} ms p95=${times[(times.size * 95) / 100]} ms " +
-                        "max=${times.last()} ms all=$times blockTokens=$projected turns=${turns.size}")
+                        "max=${times.last()} ms all=$times blockTokens=$projected turns=${turns.size} lastStages=$lastStages")
                 } catch (t: Throwable) {
                     Log.e(TAG, "COMPRESS failed: ${t.javaClass.simpleName}: ${t.message}", t)
                 }
