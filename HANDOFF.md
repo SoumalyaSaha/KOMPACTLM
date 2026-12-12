@@ -1598,3 +1598,32 @@ After generation: rss 2,880,304 kB (anon 85,744 + file 2,781,976). MemAvailable 
 not sampled during the run `[U]`.
 Decode 1.23 tok/s is inside the expected 1-2.5 tok/s band that was pre-registered for a
 streamed model before E2, and the output is coherent (haiku sequence, PASS).
+
+---
+
+## 14. v2 Pillar 3 prototype (deterministic context compaction) - 2026-12-12
+
+Branch `v2-pillar3`. Host-side Kotlin only, behind no UI: `engine/compression/Compression.kt`
+(models + `DeterministicContextCompressor`), `CompressionStateCodec.kt` (persistence),
+`CompressionGatesTest.kt`. Spec: `Pillar 3 compaction spec.txt` (authority).
+
+**Host tests: 192/192 green** (189 prior + 3 new gate tests).
+
+Acceptance gates on the planted corpus (`nCtx` 8,192, 34 turns, 282 candidates):
+
+| Gate | Required | Measured |
+|---|---|---|
+| Constraint recall@600 | >= 0.90 | **1.00 (8/8)** |
+| Code signature recall | >= 0.95 | **1.00 (5/5)** |
+| Supersession accuracy / stale rendered | 1.00 / 0 | **1 edge (Vulkan->OpenCL), 0 stale** |
+| Token cap violations | 0 | **0 (487 rendered tokens)** |
+| No compression loop | second pass idle | **NotNeeded** |
+| Determinism (I7) | byte-identical | **identical** |
+| Persistence round-trip | state == decoded | **equal** |
+| Selection p95 < 5 ms (device) | device gate | **not measured on device**; host selection 83 ms cold JVM (`[U]`) |
+
+Deviations from the spec (all recorded, none silent): the retained-tail rule that never
+splits a user/assistant pair is not enforced; superseded items are counted but only current
+items are persisted in the block; cue matching uses compiled word-boundary regexes instead
+of an Aho-Corasick automaton (same result, simpler); section redistribution is a two-pass
+approximation of 6.2 rather than the exact demand-proportional allocator.
