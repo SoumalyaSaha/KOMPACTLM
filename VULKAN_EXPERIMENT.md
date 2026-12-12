@@ -60,6 +60,15 @@ failure, not an offload-tuning issue. **No Vulkan speed or correctness benchmark
 exists, and this branch must not be merged.** Reproduce with the same environment
 variables; the host paths are machine-local and are not committed.
 
+**Clean-install control (2026-12-12).** Uninstalled KOMPACTLM, installed this
+branch's signed APK fresh, pushed `Qwen3.5-0.8B-Q4_K_M.gguf` from
+`unsloth/Qwen3.5-0.8B-GGUF` (532,517,120 B, SHA-256
+`bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517`), launched,
+and ran `SMOKE_ENGINE`. It still faulted at the same
+`ggml_vk_create_buffer_device` line ~6 s into load. The identical GGUF on the
+`main` CPU release loads at 30,976 ctx and generates, so this is not a stale
+APK or a bad model file.
+
 ## Build on a Vulkan-ready machine
 
 Prerequisites: Windows host C++ compiler + libs OR Linux host + tools; `glslc`; Vulkan headers + runtime; `SPIRV-Headers`; arm64 Android phone with Vulkan driver; complete supported GGUF; enough free disk + RAM; enough phone storage; appropriate `n_gpu_layers`. Android `libvulkan.so` runtime exists on device. Use NDK `glslc`, but build nested host shader generator with a **host** toolchain. Android SDK `sdkmanager shader-tools` isn't sufficient for `glslc`; NDK shader-tools supplies it. Use `git submodule update --init` for `core-native/llama.cpp`. Run the A/B checks above after building.
