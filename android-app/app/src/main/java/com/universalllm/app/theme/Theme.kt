@@ -6,23 +6,27 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-// LM Studio-like dark theme (UI_BRIEF §3): near-black background (#0F1115),
-// blue accent (#2F7CF6) for the selected nav item and primary buttons.
+// Approved near-black surfaces with a restrained violet selection color.
 private val DarkColors = darkColorScheme(
-  primary = Color(0xFF2F7CF6),
-  onPrimary = Color.White,
-  primaryContainer = Color(0xFF1D4E9E),
-  onPrimaryContainer = Color(0xFFD6E4FF),
-  secondary = Color(0xFF7AA5F8),
-  background = Color(0xFF0F1115),
-  onBackground = Color(0xFFE8EAED),
-  surface = Color(0xFF171A21),
-  onSurface = Color(0xFFE8EAED),
-  surfaceVariant = Color(0xFF1F232D),
-  onSurfaceVariant = Color(0xFF9AA0AE),
-  error = Color(0xFFE5484D),
-  onError = Color.White,
-  outline = Color(0xFF2A2E38)
+  primary = Color(0xFFC6AEE8),
+  onPrimary = Color(0xFF271737),
+  primaryContainer = Color(0xFF342A41),
+  onPrimaryContainer = Color(0xFFF3E6FF),
+  secondary = Color(0xFFC5ADC9),
+  secondaryContainer = Color(0xFF342A41),
+  onSecondaryContainer = Color(0xFFE9DAFA),
+  background = Color(0xFF080809),
+  onBackground = Color(0xFFF4F4F5),
+  surface = Color(0xFF151516),
+  surfaceContainer = Color(0xFF151516),
+  surfaceContainerHigh = Color(0xFF1B191D),
+  outlineVariant = Color(0xFF303033),
+  onSurface = Color(0xFFF4F4F5),
+  surfaceVariant = Color(0xFF212024),
+  onSurfaceVariant = Color(0xFFBABABC),
+  error = Color(0xFFFFB4AB),
+  onError = Color(0xFF690005),
+  outline = Color(0xFF535058)
 )
 
 @Composable

@@ -1,5 +1,6 @@
 package com.universalllm.app.engine.contract
 
+import com.universalllm.app.engine.reasoning.ReasoningCapability
 import com.universalllm.app.engine.reasoning.ReasoningEffort
 import kotlinx.coroutines.flow.Flow
 
@@ -47,6 +48,13 @@ interface Engine {
     fun getDefaults(): Flow<ModelDefaults>
 
     fun setDefaults(defaults: ModelDefaults)
+
+    /**
+     * Chat: the reasoning control the loaded model supports, or null when nothing is loaded.
+     * Detected from the model's chat template, never from its name. Additive with a default
+     * so existing implementations keep compiling.
+     */
+    fun reasoningCapability(): ReasoningCapability? = null
 }
 
 // ---- engine-defined types -------------------------------------------------------------------

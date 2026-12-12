@@ -7,6 +7,7 @@ import com.universalllm.app.engine.contract.GgufFile
 import com.universalllm.app.engine.contract.ModelDetail
 import com.universalllm.app.engine.contract.ModelSummary
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import com.universalllm.app.engine.contract.DownloadProgress
@@ -20,7 +21,7 @@ enum class ExploreSort(val label: String) {
   MOST_STARS("Most stars")
 }
 
-class ExploreViewModel(private val engine: Engine) : ViewModel() {
+class ExploreViewModel(private val engine: Engine, private val session: com.universalllm.app.AppSession = com.universalllm.app.AppSession()) : ViewModel() {
   val query = MutableStateFlow("")
   val sort = MutableStateFlow(ExploreSort.RECOMMENDED)
   val results = MutableStateFlow<List<ModelSummary>>(emptyList())
@@ -33,6 +34,8 @@ class ExploreViewModel(private val engine: Engine) : ViewModel() {
   val outcomes = MutableStateFlow<Map<DownloadKey, DownloadProgress>>(emptyMap())
   val downloadError = MutableStateFlow<String?>(null)
   val searchError = MutableStateFlow<String?>(null)
+
+  val knownCapabilities = MutableStateFlow<Map<String, List<String>>>(emptyMap())
 
   private var searchJob: Job? = null
   private var detailJob: Job? = null
@@ -85,6 +88,13 @@ class ExploreViewModel(private val engine: Engine) : ViewModel() {
       try {
         engine.modelDetail(repoId).collect { d ->
           detail.value = d
+          val signature = d.summary.name.lowercase()
+          val seen = session.knownModelCapabilities.value - signature
+          session.knownModelCapabilities.value = seen.entries.toList().takeLast(127).associate { it.toPair() } +
+            (signature to d.capabilities.map { it.lowercase() }.toSet())
+          val recent = knownCapabilities.value - d.summary.repoId
+          knownCapabilities.value = (recent.entries.toList().takeLast(127).associate { it.toPair() }) +
+            (d.summary.repoId to d.capabilities)
           detailLoading.value = false
         }
       } catch (e: CancellationException) { throw e } catch (e: Exception) {
@@ -101,13 +111,23 @@ class ExploreViewModel(private val engine: Engine) : ViewModel() {
     detailLoading.value = false
   }
 
+  fun cancelDownload() {
+    val key = downloading.value ?: return
+    val previous = outcomes.value[key]
+    if (previous?.state in setOf(DownloadState.Verifying, DownloadState.Done, DownloadState.Failed, DownloadState.Cancelled)) return
+    downloadJob?.cancel()
+    val cancelled = previous?.copy(state = DownloadState.Cancelled, error = null)
+      ?: DownloadProgress(key.repo, key.name, 0, 0, 0.0, 0, 0, DownloadState.Cancelled)
+    outcomes.value = outcomes.value + (key to cancelled)
+  }
+
   fun download(file: GgufFile) {
     val repoId = detail.value?.summary?.repoId ?: return
     val key = DownloadKey(repoId, file.name)
     if (!downloading.compareAndSet(null,key)) return
     downloadError.value = null
     outcomes.value = outcomes.value - key
-    downloadJob = viewModelScope.launch {
+    downloadJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
       var terminal = false
       try {
         engine.downloadModel(repoId, file.name).collect { progress ->

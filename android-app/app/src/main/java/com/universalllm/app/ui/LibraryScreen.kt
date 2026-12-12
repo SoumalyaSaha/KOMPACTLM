@@ -1,7 +1,5 @@
 package com.universalllm.app.ui
 
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -21,18 +19,16 @@ import androidx.compose.material.icons.filled.FolderOff
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -58,8 +54,6 @@ fun LibraryScreen(
   val loadingPath by vm.loadingPath.collectAsStateWithLifecycle()
   val deleteCandidate by vm.deleteCandidate.collectAsStateWithLifecycle()
   val loaded by vm.loaded.collectAsStateWithLifecycle()
-  val autoFitContext by vm.autoFitContext.collectAsStateWithLifecycle()
-  val contextLength by vm.contextLength.collectAsStateWithLifecycle()
   var requestedPath by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
   androidx.compose.runtime.LaunchedEffect(loaded, loadingPath) {
     if (requestedPath != null && loaded?.model?.path == requestedPath && loadingPath == null) {
@@ -77,8 +71,8 @@ fun LibraryScreen(
 
   Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
     Text(
-      "My Models",
-      style = MaterialTheme.typography.titleLarge,
+      "On this device",
+      style = MaterialTheme.typography.titleMedium,
       modifier = Modifier.padding(top = 12.dp)
     )
     Text("Models are stored in this app’s library.")
@@ -90,65 +84,34 @@ fun LibraryScreen(
       placeholder = { Text("Filter models...") },
       singleLine = true
     )
+    // Context window for the next load. AutoFit = null (the planner's safe maximum);
+    // Custom is snapped to 64 tokens and the engine still enforces autoFitCtx.
+    val requestedContext by vm.requestedContext.collectAsStateWithLifecycle()
+    var customContext by remember { androidx.compose.runtime.mutableStateOf(requestedContext != null) }
+    Text(
+      "Context for next load: " +
+        (if (customContext) "${requestedContext ?: 4096} tokens (custom)" else "AutoFit"),
+      style = MaterialTheme.typography.bodySmall,
+      modifier = Modifier.padding(top = 8.dp)
+    )
+    androidx.compose.material3.Slider(
+      value = (requestedContext ?: 4096).toFloat(),
+      onValueChange = {
+        customContext = true
+        vm.requestContext(it.toInt())
+      },
+      valueRange = 512f..32768f,
+      modifier = Modifier.fillMaxWidth()
+    )
+    androidx.compose.material3.TextButton(
+      onClick = { customContext = false; vm.requestContext(null) },
+    ) { Text("Use AutoFit") }
     Text(
       "Showing ${shown.size} models",
       style = MaterialTheme.typography.bodySmall,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
       modifier = Modifier.padding(vertical = 8.dp)
     )
-
-    // Per-load context selection. `AutoFit` sends nCtx=null; explicit sends nCtx.
-    // This changes the *next* load; it cannot resize an already loaded model.
-    SectionTitle("Context window for next load")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      FilterChip(
-        selected = autoFitContext,
-        onClick = { vm.setAutoFit(true) },
-        label = { Text("AutoFit") },
-        enabled = !busy
-      )
-      FilterChip(
-        selected = !autoFitContext,
-        onClick = { vm.setAutoFit(false) },
-        label = { Text("Custom") },
-        enabled = !busy
-      )
-    }
-    Text(
-      if (autoFitContext) "Largest safe context chosen by the planner"
-      else "%,d tokens requested".format(contextLength),
-      style = MaterialTheme.typography.bodySmall,
-      color = MaterialTheme.colorScheme.onSurfaceVariant
-    )
-    Slider(
-      value = contextLength.toFloat(),
-      // Dragging selects Custom. Values are rounded to 64 tokens, not to 128 coarse ticks, so
-      // the thumb follows the finger instead of jumping back to a fixed value.
-      onValueChange = { vm.chooseCustomContext(it.toInt()) },
-      valueRange = 512f..32_768f,
-      enabled = !busy,
-      modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
-    )
-    Row(
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-      modifier = Modifier.horizontalScroll(rememberScrollState())
-    ) {
-      listOf(2048, 4096, 8192, 16_384, 32_768).forEach { preset ->
-        FilterChip(
-          selected = !autoFitContext && contextLength == preset,
-          onClick = { vm.chooseCustomContext(preset) },
-          label = { Text("${preset / 1024}k") },
-          enabled = !busy
-        )
-      }
-    }
-    Text(
-      "512 min, 32,768 max. Already loaded model unchanged; eject + reload to apply.",
-      style = MaterialTheme.typography.bodySmall,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.padding(bottom = 4.dp)
-    )
-
     if (isLoading) {
       LoadingState("Loading library…")
     } else if (models.isEmpty()) {
@@ -178,13 +141,7 @@ fun LibraryScreen(
             model = model,
             isLoading = loadingPath == model.path,
             enabled = !busy,
-            onClick = {
-              requestedPath = model.path
-              vm.load(
-                model,
-                requestedCtx = if (autoFitContext) null else contextLength,
-              )
-            },
+            onClick = { requestedPath = model.path; vm.load(model) },
             onDelete = { vm.requestDelete(model) }
           )
         }
@@ -227,11 +184,8 @@ fun LocalModelRow(
       Column(Modifier.weight(1f)) {
         Text(model.name, style = MaterialTheme.typography.titleSmall)
         Spacer(Modifier.height(4.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-          TagChip(model.format)
-          TagChip(model.quant)
-          TagChip(formatBytes(model.sizeBytes))
-        }
+        Text("${model.format} · ${model.quant} · ${formatBytes(model.sizeBytes)}",
+          style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(4.dp))
         Text(
           "Last used ${model.lastUsedAgo}",
@@ -242,6 +196,7 @@ fun LocalModelRow(
       if (isLoading) {
         CircularProgressIndicator(modifier = Modifier.size(24.dp))
       } else {
+        TextButton(onClick = onClick, enabled = enabled) { Text("Load") }
         IconButton(onClick = onDelete, enabled = enabled) {
           Icon(Icons.Filled.Delete, contentDescription = "Delete ${model.name}")
         }

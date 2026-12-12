@@ -29,6 +29,8 @@ import com.universalllm.app.engine.hf.RemoteModels
 import com.universalllm.app.engine.planner.Guardrail
 import com.universalllm.app.engine.planner.GuardrailPreset
 import com.universalllm.app.engine.planner.KvType
+import com.universalllm.app.engine.reasoning.ReasoningCapability
+import com.universalllm.app.engine.reasoning.ReasoningCapabilityDetector
 import com.universalllm.app.engine.planner.Planner
 import com.universalllm.app.engine.profiler.CpuInfo
 import com.universalllm.app.engine.profiler.DeviceProfile
@@ -171,6 +173,7 @@ class RealEngine(
                     kvType = kvType.wireName,
                 ),
             )
+            cachedReasoning = null
             LoadedModel.path = path
             LoadedModel.bytes = file.length()
             LoadedModel.ctx = loaded.ctx
@@ -192,9 +195,20 @@ class RealEngine(
         }
     }
 
+    @Volatile private var cachedReasoning: ReasoningCapability? = null
+
+    override fun reasoningCapability(): ReasoningCapability? {
+        if (LoadedModel.path == null) return null
+        cachedReasoning?.let { return it }
+        val capability = ReasoningCapabilityDetector.detect(NativeEngine.chatTemplate())
+        cachedReasoning = capability
+        return capability
+    }
+
     override fun eject(): Flow<EjectResult> = flow {
         val result = NativeEngine.eject()
         LoadedModel.clear()
+        cachedReasoning = null
         tokensGenerated = 0L
         InferenceService.stop(appContext)
         emit(EjectResult(result.wasLoaded, result.ms))
@@ -225,6 +239,7 @@ class RealEngine(
                 minP = params.minP.coerceIn(0.0f, 1.0f),
                 repeatPenalty = params.repeatPenalty.coerceIn(0.5f, 2.0f),
                 seed = params.seed,
+                reasoningEffort = params.reasoningEffort,
             )
 
             val compressionCancelled = java.util.concurrent.atomic.AtomicBoolean(false)

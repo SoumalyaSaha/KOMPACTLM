@@ -1,6 +1,14 @@
 package com.universalllm.app.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,7 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
@@ -63,6 +71,7 @@ fun ExploreScreen(factory: AppViewModelFactory) {
   val detailLoading by vm.detailLoading.collectAsStateWithLifecycle()
   val detailError by vm.detailError.collectAsStateWithLifecycle()
   val downloading by vm.downloading.collectAsStateWithLifecycle()
+  val capabilities by vm.knownCapabilities.collectAsStateWithLifecycle()
   val outcomes by vm.outcomes.collectAsStateWithLifecycle()
   val downloadError by vm.downloadError.collectAsStateWithLifecycle()
   val searchError by vm.searchError.collectAsStateWithLifecycle()
@@ -78,7 +87,8 @@ fun ExploreScreen(factory: AppViewModelFactory) {
       outcomes = outcomes,
       downloadError = downloadError,
       onBack = { vm.clearDetail() },
-      onDownload = { file -> vm.download(file) }
+      onDownload = { file -> vm.download(file) },
+      onCancel = vm::cancelDownload
     )
     return
   }
@@ -129,7 +139,7 @@ fun ExploreScreen(factory: AppViewModelFactory) {
         contentPadding = PaddingValues(bottom = 8.dp)
       ) {
         items(results, key = { it.repoId }) { model ->
-          ModelSummaryRow(model, onClick = { vm.select(model.repoId) })
+          ModelSummaryRow(model, capabilities[model.repoId].orEmpty(), onClick = { vm.select(model.repoId) })
         }
       }
     }
@@ -137,38 +147,37 @@ fun ExploreScreen(factory: AppViewModelFactory) {
 }
 
 @Composable
-fun ModelSummaryRow(model: ModelSummary, onClick: () -> Unit) {
+fun ModelSummaryRow(model: ModelSummary, capabilities: List<String> = emptyList(), onClick: () -> Unit) {
+  val tokens = capabilities.map { it.lowercase().trim().replace('-', ' ').replace('_', ' ') }.toSet()
+  val marks = buildList {
+    if (tokens.any { it in setOf("vision", "image input", "image to text") }) add(Icons.Filled.Visibility to "Image input")
+    if (tokens.any { it in setOf("image generation", "text to image") }) add(Icons.Filled.AutoAwesome to "Image generation")
+    if (tokens.any { it in setOf("tools", "tool use", "tool calling", "function calling") }) add(Icons.Filled.Build to "Tool calling")
+    if (tokens.any { it in setOf("reasoning", "thinking") }) add(Icons.Filled.Psychology to "Reasoning")
+  }
   Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
-    Column(Modifier.fillMaxWidth().padding(12.dp)) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        CompanyLogo(repoId = model.repoId, name = model.name)
-        Spacer(Modifier.width(10.dp))
-        Text(
-          model.name,
-          style = MaterialTheme.typography.titleSmall,
-          modifier = Modifier.weight(1f)
-        )
-        if (model.staffPick) {
-          TagChip("Staff Pick", color = Color(0xFF2F7CF6), textColor = Color.White)
+    Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+      ModelArtwork(model.repoId)
+      Column(Modifier.weight(1f)) {
+        Text(model.name, style = MaterialTheme.typography.titleSmall)
+        Text(model.repoId.substringBefore('/'), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+        Text(model.description, maxLines = 2, overflow = TextOverflow.Ellipsis,
+          style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(4.dp))
+        Text("${formatCount(model.downloads)} downloads · ★ ${model.stars} · Updated ${model.updatedAgo}",
+          style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (model.staffPick) Text("Staff pick", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+      }
+      if (marks.isNotEmpty()) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        marks.forEach { (icon, label) ->
+          Icon(icon, label, Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
       }
-      Text(
-        model.description,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant
-      )
-      Spacer(Modifier.height(4.dp))
-      Text(
-        "${formatCount(model.downloads)} downloads · ★ ${model.stars} · Updated ${model.updatedAgo}",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant
-      )
     }
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ModelDetailView(
   detail: ModelDetail?,
@@ -178,7 +187,8 @@ fun ModelDetailView(
   outcomes: Map<ExploreViewModel.DownloadKey, DownloadProgress>,
   downloadError: String?,
   onBack: () -> Unit,
-  onDownload: (GgufFile) -> Unit
+  onDownload: (GgufFile) -> Unit,
+  onCancel: () -> Unit
 ) {
   Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
     Row(
@@ -186,7 +196,7 @@ fun ModelDetailView(
       verticalAlignment = Alignment.CenterVertically
     ) {
       IconButton(onClick = onBack) {
-        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
       }
       Text("Model details", style = MaterialTheme.typography.titleMedium)
     }
@@ -222,7 +232,8 @@ fun ModelDetailView(
           progress = outcomes[key],
           active = downloading == key,
           downloadDisabled = downloading != null,
-          onDownload = { onDownload(file) }
+          onDownload = { onDownload(file) },
+          onCancel = onCancel
         )
       }
       item {
@@ -232,7 +243,7 @@ fun ModelDetailView(
         StatRow("Formats", detail.formats.joinToString(", "))
         if (detail.capabilities.isNotEmpty()) {
           Text("Capabilities", style = MaterialTheme.typography.bodyMedium)
-          Row(
+          FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.padding(top = 4.dp)
           ) {
@@ -252,7 +263,8 @@ fun GgufFileRow(
   progress: DownloadProgress?,
   active: Boolean,
   downloadDisabled: Boolean,
-  onDownload: () -> Unit
+  onDownload: () -> Unit,
+  onCancel: () -> Unit
 ) {
   Card(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
     Column(Modifier.fillMaxWidth().padding(12.dp)) {
@@ -303,6 +315,7 @@ fun GgufFileRow(
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             Text(if (progress?.state == DownloadState.Verifying) "Verifying…" else "Preparing download…")
           }
+          if (progress?.state != DownloadState.Verifying) TextButton(onClick = onCancel) { Text("Cancel download") }
         }
         progress?.state == DownloadState.Failed || progress?.state == DownloadState.Cancelled -> {
           Text(progress?.error ?: if (progress?.state == DownloadState.Cancelled) "Download cancelled." else "Download failed.")

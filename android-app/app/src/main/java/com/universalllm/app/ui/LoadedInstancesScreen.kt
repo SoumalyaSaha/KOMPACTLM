@@ -1,6 +1,8 @@
 package com.universalllm.app.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,6 +23,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -32,12 +41,14 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.universalllm.app.AppViewModelFactory
 import com.universalllm.app.viewmodel.LoadedViewModel
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LoadedInstancesScreen(
   factory: AppViewModelFactory,
   onNavigateToLibrary: () -> Unit
 ) {
   val vm: LoadedViewModel = viewModel(factory = factory)
+  var confirmEject by rememberSaveable { mutableStateOf(false) }
   val loaded by vm.loaded.collectAsStateWithLifecycle()
   val loadedModel = loaded?.model
   val loadedCtx = loaded?.result?.ctx ?: 0
@@ -46,12 +57,8 @@ fun LoadedInstancesScreen(
   val lastRequest by vm.lastRequest.collectAsStateWithLifecycle()
   val isEjecting by vm.isEjecting.collectAsStateWithLifecycle()
 
-  Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
-    Text(
-      "Loaded Instances",
-      style = MaterialTheme.typography.titleLarge,
-      modifier = Modifier.padding(top = 12.dp, bottom = 8.dp)
-    )
+  Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+    Spacer(Modifier.height(10.dp))
     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     val model = loadedModel
     if (model == null) {
@@ -76,12 +83,12 @@ fun LoadedInstancesScreen(
             }
             TagChip(
               "Loaded",
-              color = Color(0xFF1F6F3B),
-              textColor = Color(0xFFB7F0C9)
+              color = Color(0xFF342A41),
+              textColor = Color(0xFFC6AEE8)
             )
           }
           Spacer(Modifier.height(8.dp))
-          Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             TagChip(formatBytes(model.sizeBytes))
             TagChip(model.format)
             TagChip(model.quant)
@@ -94,17 +101,18 @@ fun LoadedInstancesScreen(
           }
           Spacer(Modifier.height(12.dp))
           Button(
-            onClick = { vm.eject() },
+            onClick = { confirmEject = true },
             enabled = !busy,
             colors = ButtonDefaults.buttonColors(
-              containerColor = MaterialTheme.colorScheme.error
+              containerColor = MaterialTheme.colorScheme.primaryContainer,
+              contentColor = MaterialTheme.colorScheme.onPrimaryContainer
             ),
             modifier = Modifier.fillMaxWidth()
           ) {
             if (isEjecting) {
               CircularProgressIndicator(
                 modifier = Modifier.size(18.dp),
-                color = MaterialTheme.colorScheme.onError
+                color = MaterialTheme.colorScheme.onPrimaryContainer
               )
               Spacer(Modifier.width(8.dp))
             }
@@ -161,4 +169,11 @@ fun LoadedInstancesScreen(
       }
     }
   }
+  if (confirmEject && loadedModel != null && !busy) AlertDialog(
+    onDismissRequest = { confirmEject = false },
+    title = { Text("Eject model?") },
+    text = { Text("Frees memory without deleting ${loadedModel.name} from Library.") },
+    confirmButton = { TextButton(onClick = { confirmEject = false; vm.eject() }) { Text("Eject model") } },
+    dismissButton = { TextButton(onClick = { confirmEject = false }) { Text("Cancel") } }
+  )
 }

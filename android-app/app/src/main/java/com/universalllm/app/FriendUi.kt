@@ -2,6 +2,7 @@ package com.universalllm.app
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,11 +10,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Explore
-import androidx.compose.material.icons.filled.LibraryBooks
+import androidx.compose.material.icons.automirrored.filled.LibraryBooks
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -74,9 +75,9 @@ fun FriendUi(owner: FriendUiOwner, demo: Boolean = false) {
 }
 
 enum class Tab(val label: String, val icon: ImageVector) {
-  CHAT("Chat", Icons.Filled.Chat),
+  CHAT("Chat", Icons.AutoMirrored.Filled.Chat),
   EXPLORE("Explore", Icons.Filled.Explore),
-  LIBRARY("Library", Icons.Filled.LibraryBooks),
+  LIBRARY("Library", Icons.AutoMirrored.Filled.LibraryBooks),
   LOADED("Loaded", Icons.Filled.Memory),
   TASK_MANAGER("Task Mgr", Icons.Filled.Dashboard)
 }
@@ -116,11 +117,13 @@ fun AppShell(factory: AppViewModelFactory, demo: Boolean) {
         Column(Modifier.weight(1f)) {
           AppTopBar(
             showDefaults = showDefaults,
+            tab = tab,
+            chatOwnsTopBar = !showDefaults && tab == Tab.CHAT,
             demo = demo,
             onBack = { showDefaults = false },
             onSettings = { showDefaults = true }
           )
-          AppContent(tab = tab, showDefaults = showDefaults, factory = factory, onNavigate = navigate)
+          AppContent(tab = tab, showDefaults = showDefaults, factory = factory, onNavigate = navigate, demo = demo, onSettings = { showDefaults = true })
         }
       }
     } else {
@@ -128,13 +131,15 @@ fun AppShell(factory: AppViewModelFactory, demo: Boolean) {
         topBar = {
           AppTopBar(
             showDefaults = showDefaults,
+            tab = tab,
+            chatOwnsTopBar = !showDefaults && tab == Tab.CHAT,
             demo = demo,
             onBack = { showDefaults = false },
             onSettings = { showDefaults = true }
           )
         },
         bottomBar = {
-          NavigationBar {
+          NavigationBar(containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surface) {
             Tab.entries.forEach { t ->
               NavigationBarItem(
                 selected = !showDefaults && tab == t,
@@ -146,8 +151,8 @@ fun AppShell(factory: AppViewModelFactory, demo: Boolean) {
           }
         }
       ) { padding ->
-        Box(Modifier.padding(padding)) {
-          AppContent(tab = tab, showDefaults = showDefaults, factory = factory, onNavigate = navigate)
+        Box(Modifier.padding(padding).consumeWindowInsets(padding)) {
+          AppContent(tab = tab, showDefaults = showDefaults, factory = factory, onNavigate = navigate, demo = demo, onSettings = { showDefaults = true })
         }
       }
     }
@@ -156,13 +161,20 @@ fun AppShell(factory: AppViewModelFactory, demo: Boolean) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AppTopBar(showDefaults: Boolean, demo: Boolean, onBack: () -> Unit, onSettings: () -> Unit) {
+fun AppTopBar(showDefaults: Boolean, tab: Tab, chatOwnsTopBar: Boolean, demo: Boolean, onBack: () -> Unit, onSettings: () -> Unit) {
+  if (chatOwnsTopBar) return
   TopAppBar(
-    title = { Text(if (showDefaults) "Local Model Defaults" else "KOMPACTLM") },
+    title = { Text(if (showDefaults) "Settings" else when (tab) {
+      Tab.CHAT -> "Universal LLM"
+      Tab.EXPLORE -> "Explore"
+      Tab.LIBRARY -> "Library"
+      Tab.LOADED -> "Loaded Instances"
+      Tab.TASK_MANAGER -> "Task Manager"
+    }) },
     navigationIcon = {
       if (showDefaults) {
         IconButton(onClick = onBack) {
-          Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+          Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
         }
       }
     },
@@ -183,7 +195,9 @@ fun AppContent(
   tab: Tab,
   showDefaults: Boolean,
   factory: AppViewModelFactory,
-  onNavigate: (Tab) -> Unit
+  onNavigate: (Tab) -> Unit,
+  demo: Boolean,
+  onSettings: () -> Unit
 ) {
   if (showDefaults) {
     DefaultsScreen(factory = factory)
@@ -192,7 +206,8 @@ fun AppContent(
   when (tab) {
     Tab.CHAT -> ChatScreen(
       factory = factory,
-      onNavigateToLibrary = { onNavigate(Tab.LIBRARY) }
+      onNavigateToLibrary = { onNavigate(Tab.LIBRARY) },
+      demo = demo, onSettings = onSettings, onNavigate = onNavigate
     )
     Tab.EXPLORE -> ExploreScreen(factory = factory)
     Tab.LIBRARY -> LibraryScreen(

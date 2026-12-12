@@ -11,6 +11,8 @@ class AppSession {
   val loaded = MutableStateFlow<Loaded?>(null)
   val uncertainPath = MutableStateFlow<String?>(null)
   val lastRequest = MutableStateFlow<RequestRecord?>(null)
+  val knownModelCapabilities = MutableStateFlow<Map<String, Set<String>>>(emptyMap())
+  val requestedContext = MutableStateFlow<Int?>(null)
   val busy = MutableStateFlow(false)
   fun clearLoaded() { loaded.value = null; uncertainPath.value = null }
   fun markUnknown() {

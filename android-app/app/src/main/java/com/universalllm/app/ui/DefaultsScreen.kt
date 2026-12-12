@@ -13,6 +13,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -34,6 +39,9 @@ import com.universalllm.app.viewmodel.DefaultsViewModel
 @Composable
 fun DefaultsScreen(factory: AppViewModelFactory) {
   val vm: DefaultsViewModel = viewModel(factory = factory)
+  val requested by vm.requestedContext.collectAsStateWithLifecycle()
+  var editing by rememberSaveable { mutableStateOf(false) }
+  var next by rememberSaveable { mutableStateOf<Int?>(null) }
   val defaults by vm.defaults.collectAsStateWithLifecycle()
 
   val d = defaults
@@ -48,6 +56,10 @@ fun DefaultsScreen(factory: AppViewModelFactory) {
   ) {
     item {
       SectionTitle("Model defaults")
+      TextButton(onClick = { next = requested; editing = true }, modifier = Modifier.fillMaxWidth()) {
+        Text("Context window", modifier = Modifier.weight(1f))
+        Text(requested?.let { "%,d".format(it) } ?: "AutoFit")
+      }
       Text("Minimum AutoFit context length", style = MaterialTheme.typography.bodyMedium)
       Text(
         "Require AutoFit to provide at least this many tokens of context. Models that cannot meet this minimum will fail to load.",
@@ -175,4 +187,21 @@ fun DefaultsScreen(factory: AppViewModelFactory) {
       )
     }
   }
+  if (editing) AlertDialog(
+    onDismissRequest = { editing = false },
+    title = { Text("Context window") },
+    text = {
+      Column {
+        Text("Applies at the next model load. The engine will reject values above its safe limit.")
+        listOf<Int?>(null, 2048, 4096, 8192).forEach { item ->
+          Row(Modifier.fillMaxWidth().clickable { next = item }, verticalAlignment = Alignment.CenterVertically) {
+            RadioButton(selected = item == next, onClick = { next = item })
+            Text(item?.let { "%,d tokens".format(it) } ?: "AutoFit")
+          }
+        }
+      }
+    },
+    confirmButton = { TextButton(onClick = { vm.requestContext(next); editing = false }) { Text("Apply on next load") } },
+    dismissButton = { TextButton(onClick = { editing = false }) { Text("Cancel") } }
+  )
 }

@@ -27,10 +27,10 @@ class AppViewModelFactory(
   override fun <T : ViewModel> create(modelClass: KClass<T>, extras: CreationExtras): T {
     return when (modelClass) {
       ChatViewModel::class -> ChatViewModel(engine, session)
-      ExploreViewModel::class -> ExploreViewModel(engine)
+      ExploreViewModel::class -> ExploreViewModel(engine, session)
       LibraryViewModel::class -> LibraryViewModel(engine, session)
       LoadedViewModel::class -> LoadedViewModel(engine, session)
-      DefaultsViewModel::class -> DefaultsViewModel(engine)
+      DefaultsViewModel::class -> DefaultsViewModel(engine, session)
       TaskManagerViewModel::class -> TaskManagerViewModel(engine)
       else -> throw IllegalArgumentException("Unknown ViewModel: ${modelClass.simpleName}")
     } as T
