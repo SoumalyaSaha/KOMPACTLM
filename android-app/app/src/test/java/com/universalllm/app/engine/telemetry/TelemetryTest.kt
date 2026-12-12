@@ -43,6 +43,28 @@ class TelemetryParsersTest {
     }
 
     @Test
+    fun parsesPsiMemoryPressure() {
+        val text = """
+            some avg10=2.50 avg60=1.25 avg300=0.50 total=123456789
+            full avg10=0.75 avg60=0.25 avg300=0.10 total=9876543
+        """.trimIndent()
+        val psi = PsiPressure.parse(text)!!
+        assertEquals(2.50, psi.someAvg10, 0.0001)
+        assertEquals(1.25, psi.someAvg60, 0.0001)
+        assertEquals(0.50, psi.someAvg300, 0.0001)
+        assertEquals(123_456_789L, psi.someTotalUs)
+        assertEquals(0.75, psi.fullAvg10, 0.0001)
+        assertEquals(9_876_543L, psi.fullTotalUs)
+    }
+
+    @Test
+    fun psiRejectsIncompleteOrEmptyInput() {
+        assertNull(PsiPressure.parse(""))
+        assertNull(PsiPressure.parse("some avg10=1.0 avg60=1.0 avg300=1.0 total=1\n"))
+        assertNull(PsiPressure.parse("some avg10=x avg60=1.0 avg300=1.0 total=1\nfull avg10=1.0 avg60=1.0 avg300=1.0 total=1\n"))
+    }
+
+    @Test
     fun ioWithoutReadBytesIsNotUsable() {
         assertNull(ProcessCounters.parseIo("rchar: 1\n"))
         assertNull(ProcessCounters.parseIo(""))

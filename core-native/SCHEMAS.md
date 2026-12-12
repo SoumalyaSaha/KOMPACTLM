@@ -368,6 +368,11 @@ pass the engine's cumulative `tokensGenerated`; the sampler computes the deltas.
   RSS number would make an mmap'd model look expensive when it is not (and vice versa).
 * `streamingFromFlash` is the §6.7 alert: `majfltDelta > 1000 × tokensDelta`. On a fully-resident
   0.5B it is `false` with under 1 fault/token; a streamed 7B is expected to trip it.
+* Pressure instrumentation (v2): `memAvailableDeltaBytes` (MemAvailable change over the window)
+  and the `psiMemory*` fields. On Android 16 `/proc/pressure/memory` **and** `/proc/vmstat` are
+  permission-denied for the app UID (verified on RMX3990 via `run-as`), so PSI reports
+  `psiMemoryReadable: false` with zeroes that must not be read as "no pressure"; the
+  MemAvailable delta is the app-accessible pressure signal.
 * `/proc/self/io` is readable in-app on the test phone (verified), so `readBytes` is real and not
   a fallback.
 * CPU % uses `USER_HZ = 100` (Linux `USER_HZ` is 100 regardless of `CONFIG_HZ`) and is capped at

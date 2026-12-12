@@ -96,6 +96,64 @@ data class ProcessCounters(
 }
 
 /**
+ * Kernel pressure-stall information from `/proc/pressure/memory` (v2 instrumentation).
+ *
+ * `avg*` fields are percentages of the trailing 10 s / 60 s / 300 s window spent stalled
+ * waiting for memory; `totalUs` is cumulative microseconds. `some` = at least one task
+ * stalled, `full` = all non-idle tasks stalled. This is the evidence source for direct-reclaim
+ * and streaming-freeze claims, which v1 could not make. Null when the kernel does not expose
+ * PSI to the app-process; the sampler records zeroes in that case rather than failing.
+ */
+data class PsiPressure(
+    val someAvg10: Double,
+    val someAvg60: Double,
+    val someAvg300: Double,
+    val someTotalUs: Long,
+    val fullAvg10: Double,
+    val fullAvg60: Double,
+    val fullAvg300: Double,
+    val fullTotalUs: Long,
+) {
+    companion object {
+        val ABSENT = PsiPressure(0.0, 0.0, 0.0, 0L, 0.0, 0.0, 0.0, 0L)
+
+        fun parse(text: String): PsiPressure? {
+            var some: PsiPressureLine? = null
+            var full: PsiPressureLine? = null
+            for (line in text.lineSequence()) {
+                val tokens = line.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                if (tokens.size < 5) continue
+                val values = HashMap<String, String>(4)
+                for (token in tokens.drop(1)) {
+                    val eq = token.indexOf('=')
+                    if (eq > 0) values[token.substring(0, eq)] = token.substring(eq + 1)
+                }
+                val parsed = PsiPressureLine(
+                    avg10 = values["avg10"]?.toDoubleOrNull() ?: continue,
+                    avg60 = values["avg60"]?.toDoubleOrNull() ?: continue,
+                    avg300 = values["avg300"]?.toDoubleOrNull() ?: continue,
+                    totalUs = values["total"]?.toLongOrNull() ?: continue,
+                )
+                when (tokens[0]) {
+                    "some" -> some = parsed
+                    "full" -> full = parsed
+                }
+            }
+            val s = some ?: return null
+            val f = full ?: return null
+            return PsiPressure(s.avg10, s.avg60, s.avg300, s.totalUs, f.avg10, f.avg60, f.avg300, f.totalUs)
+        }
+
+        private data class PsiPressureLine(
+            val avg10: Double,
+            val avg60: Double,
+            val avg300: Double,
+            val totalUs: Long,
+        )
+    }
+}
+
+/**
  * One 500 ms snapshot (BUILD_SPEC §6.7).
  *
  * Delta fields are what the gauges plot; cumulative fields are kept so a caller can detect a
@@ -130,6 +188,27 @@ data class TelemetrySnapshot(
     val majfltPerToken: Double,
     /** True when the model is being re-read from flash every token. */
     val streamingFromFlash: Boolean,
+
+    /**
+     * MemAvailable change over this window (bytes, negative under pressure). This is the
+     * pressure signal an app can actually read on Android 16: the kernel pressure files
+     * under `/proc/pressure` and `/proc/vmstat` are both permission-denied for the app
+     * UID (verified on RMX3990).
+     */
+    val memAvailableDeltaBytes: Long = 0L,
+
+    /**
+     * PSI memory pressure (percent / cumulative µs). [psiMemoryReadable] is false when the
+     * kernel denied `/proc/pressure/memory`, in which case the values are 0 and must not be
+     * read as "no pressure".
+     */
+    val psiMemoryReadable: Boolean = false,
+    val psiMemorySomeAvg10: Double = 0.0,
+    val psiMemorySomeAvg60: Double = 0.0,
+    val psiMemorySomeTotalUs: Long = 0L,
+    val psiMemoryFullAvg10: Double = 0.0,
+    val psiMemoryFullAvg60: Double = 0.0,
+    val psiMemoryFullTotalUs: Long = 0L,
 ) {
     val rssMiB: Long get() = rssBytes / (1L shl 20)
     val rssAnonMiB: Long get() = rssAnonBytes / (1L shl 20)
@@ -158,6 +237,14 @@ data class TelemetrySnapshot(
         "tokensDelta" to tokensDelta,
         "majfltPerToken" to majfltPerToken,
         "streamingFromFlash" to streamingFromFlash,
+        "memAvailableDeltaBytes" to memAvailableDeltaBytes,
+        "psiMemoryReadable" to psiMemoryReadable,
+        "psiMemorySomeAvg10" to psiMemorySomeAvg10,
+        "psiMemorySomeAvg60" to psiMemorySomeAvg60,
+        "psiMemorySomeTotalUs" to psiMemorySomeTotalUs,
+        "psiMemoryFullAvg10" to psiMemoryFullAvg10,
+        "psiMemoryFullAvg60" to psiMemoryFullAvg60,
+        "psiMemoryFullTotalUs" to psiMemoryFullTotalUs,
     )
 }
 
@@ -183,6 +270,7 @@ class TelemetrySampler(
         val cpuTicks: Long,
         val readBytes: Long,
         val tokens: Long,
+        val memAvailableBytes: Long,
     )
 
     /**
@@ -195,6 +283,9 @@ class TelemetrySampler(
         val process = ProcessMemory.parse(proc.read("/proc/self/status") ?: "")
         val stat = ProcessCounters.parseStat(proc.read("/proc/self/stat") ?: "")
         val io = ProcessCounters.parseIo(proc.read("/proc/self/io") ?: "")
+        val psiParsed = PsiPressure.parse(proc.read("/proc/pressure/memory") ?: "")
+        val psi = psiParsed ?: PsiPressure.ABSENT
+        val memAvailable = mem?.availableBytes ?: 0L
 
         if (process == null || stat == null) {
             previous = null
@@ -242,7 +333,10 @@ class TelemetrySampler(
         val decodeRate = if (elapsedSec > 0.0) tokensDelta / elapsedSec else 0.0
         val readMBps = if (elapsedSec > 0.0) (readDelta / 1e6) / elapsedSec else 0.0
 
-        previous = Sample(now, counters.minflt, counters.majflt, counters.cpuTicks, counters.readBytes, tokensGenerated)
+        previous = Sample(
+            now, counters.minflt, counters.majflt, counters.cpuTicks, counters.readBytes,
+            tokensGenerated, memAvailable,
+        )
 
         return TelemetrySnapshot(
             tsMs = now,
@@ -266,6 +360,18 @@ class TelemetrySampler(
             majfltPerToken = majfltPerToken,
             streamingFromFlash = tokensDelta > 0L &&
                 majfltDelta > majfltPerTokenThreshold * tokensDelta,
+            memAvailableDeltaBytes = if (before != null && memAvailable > 0L && before.memAvailableBytes > 0L) {
+                memAvailable - before.memAvailableBytes
+            } else {
+                0L
+            },
+            psiMemoryReadable = psiParsed != null,
+            psiMemorySomeAvg10 = psi.someAvg10,
+            psiMemorySomeAvg60 = psi.someAvg60,
+            psiMemorySomeTotalUs = psi.someTotalUs,
+            psiMemoryFullAvg10 = psi.fullAvg10,
+            psiMemoryFullAvg60 = psi.fullAvg60,
+            psiMemoryFullTotalUs = psi.fullTotalUs,
         )
     }
 
