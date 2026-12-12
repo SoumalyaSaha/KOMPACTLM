@@ -240,6 +240,7 @@ class SmokeTestReceiver : BroadcastReceiver() {
                         noRepack = intent.getBooleanExtra("noRepack", false),
                         dumpNodes = intent.getBooleanExtra("dumpNodes", false),
                         nCtx = intent.getIntExtra("nCtx", 512),
+                        traceMoe = intent.getBooleanExtra("traceMoe", false),
                     )
                     ACTION_SMOKE_CYCLE -> runCycle(context, model, cycles)
                     ACTION_SMOKE_SUSTAIN -> runSustain(context, model, seconds)
@@ -280,6 +281,7 @@ class SmokeTestReceiver : BroadcastReceiver() {
         noRepack: Boolean = false,
         dumpNodes: Boolean = false,
         nCtx: Int = 512,
+        traceMoe: Boolean = false,
     ) {
         val started = SystemClock.elapsedRealtime()
         val model = resolveModel(context, path)
@@ -311,6 +313,7 @@ class SmokeTestReceiver : BroadcastReceiver() {
                 kvType = "q8_0",
                 noRepack = noRepack,
                 dumpNodes = dumpNodes,
+                traceMoe = traceMoe,
             ),
         )
         Log.i(TAG, "load: ${load.loadMs} ms ctx=${load.ctx} batch=${load.nBatch} " +

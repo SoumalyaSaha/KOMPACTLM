@@ -1505,3 +1505,46 @@ question.
 
 Prefill of 15 tokens costs ~3.67 s in both: ubatch 15 already touches the whole expert pool,
 so read_bytes is ~8 GB for one prompt chunk - the prefill-union problem is real on OLMoE too.
+
+### 13.4 E2 - router trace replay and hit-rate curve (OLMoE)
+
+Trace: 144 decode tokens (2,289 layer visits) captured with `traceMoe`, repack off, ctx 512,
+written by `moeTraceCallback` from `ffn_moe_topk-<il>` (strided read). Slice = one
+(layer, expert) = 3,809,280 B (expert pool 3,900,702,720 B / 1,024). Simulator: EWMA heat
+(tau 2,000 tokens), pin set = top-K every 64 tokens with 1.25x hysteresis; temporal
+speculation = previous token's experts of the same layer in 25 % of the slots.
+
+| cache | K slices | LRU | heatmap | heatmap+temporal |
+|---|---|---|---|---|
+| 100 MB | 26 | 0.059 | 0.103 | 0.109 |
+| 200 MB | 52 | 0.072 | 0.168 | 0.183 |
+| 300 MB | 78 | 0.072 | 0.205 | 0.229 |
+| **450 MB** | 118 | 0.072 | 0.258 | **0.283** |
+| 600 MB | 157 | 0.433 | 0.301 | 0.327 |
+| 800 MB | 210 | 0.477 | 0.338 | 0.372 |
+| 1,000 MB | 262 | 0.564 | 0.368 | 0.400 |
+| 1,500 MB | 393 | **0.724** | 0.431 | 0.454 |
+| 2,000 MB | 525 | 0.824 | 0.477 | 0.608 |
+| 3,000 MB | 787 | 0.932 | 0.544 | 0.704 |
+
+Findings. The 0.7 bar needs ~1.5 GB of cache with plain LRU (or ~3 GB with
+heatmap+temporal); at the design's 0.45 GB cache the best policy reaches h = 0.283, far
+below it. Heatmap+temporal beats LRU only below ~1 GB; above that LRU wins because a large
+LRU retains the pool while the pin set churns. So on this device the 2 tok/s claim is not
+supported and gpt-oss-20b stays honestly labelled HeavyOffload at ~0.8-1.2 tok/s.
+Caveats: 144-token trace (short for tau = 2,000), OLMoE (16 layers x 64 experts) not
+gpt-oss (24 x 32), simple policy implementations.
+
+### 13.5 Repack-off decode cost (the open E1 question)
+
+Same prompt, 32 tokens, OLMoE, ctx 512, fresh process each:
+
+| | load | RssAnon at load | decode | tok/s |
+|---|---|---|---|---|
+| repack ON | 14,590.0 ms | 1,702,652 kB | 3,727.16 ms | 8.59 |
+| repack OFF | 3,606.0 ms | 72,936 kB | 6,733.06 ms | 4.75 |
+
+Repack-off costs ~45 % decode on this model, well past the design's 10 % line - but
+repack-ON only wins because it caches the expert pool in anon (~3.5 GB during generation),
+which is exactly what streaming cannot afford; 128-token repack-ON runs did not complete.
+This is a product decision to surface: repack-off for streaming, repack-on for resident.

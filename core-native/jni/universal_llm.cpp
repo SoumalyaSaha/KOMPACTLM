@@ -16,6 +16,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -146,6 +148,7 @@ struct LoadConfig {
     ggml_type kvType = GGML_TYPE_Q8_0;
     bool noRepack = false; // v2 E1: disable weight repacking (measure its anon cost)
     bool dumpNodes = false; // v2 E1: log graph node names via cb_eval
+    bool traceMoe = false;  // v2 E2: append per-layer selected expert ids to a trace file
 };
 
 bool parseLoadConfig(const std::string & text, LoadConfig & cfg, std::string & error) {
@@ -165,6 +168,7 @@ bool parseLoadConfig(const std::string & text, LoadConfig & cfg, std::string & e
     if (const ullm::Json * v = root.get("kvType")) cfg.kvType = kvTypeFromString(v->str("q8_0"));
     if (const ullm::Json * v = root.get("noRepack")) cfg.noRepack = v->booleanOr(false);
     if (const ullm::Json * v = root.get("dumpNodes")) cfg.dumpNodes = v->booleanOr(false);
+    if (const ullm::Json * v = root.get("traceMoe")) cfg.traceMoe = v->booleanOr(false);
 
     cfg.nCtx = std::max(256, std::min(cfg.nCtx, 131072));
     cfg.nBatch = std::max(32, std::min(cfg.nBatch, 4096));
@@ -330,6 +334,43 @@ bool nodeDumpCallback(ggml_tensor * t, bool ask, void * /*user_data*/) {
     return true;
 }
 
+// v2 E2: router trace. Records the selected expert ids of every ffn_moe_topk-<il>
+// node in execution order (one line per token visit), so an offline simulator can
+// replay cache policies. Expert ids are read through the tensor's strides: the node
+// is a VIEW into the argsort output, not a contiguous buffer.
+FILE * g_moeTrace = nullptr;
+
+bool moeTraceCallback(ggml_tensor * t, bool ask, void * /*user_data*/) {
+    if (!ask && t != nullptr && g_moeTrace != nullptr &&
+        t->op == GGML_OP_VIEW && t->type == GGML_TYPE_I32 && t->data != nullptr &&
+        strncmp(t->name, "ffn_moe_topk-", 13) == 0) {
+        const int layer = atoi(t->name + 13);
+        const int64_t nIds = t->ne[0];
+        const int64_t nTokens = t->ne[1];
+        const char * base = static_cast<const char *>(t->data);
+        for (int64_t tok = 0; tok < nTokens; ++tok) {
+            fprintf(g_moeTrace, "%d", layer);
+            for (int64_t i = 0; i < nIds; ++i) {
+                int32_t id = -1;
+                memcpy(&id, base + static_cast<size_t>(i) * t->nb[0] +
+                                  static_cast<size_t>(tok) * t->nb[1], sizeof(int32_t));
+                fprintf(g_moeTrace, " %d", id);
+            }
+            fputc('\n', g_moeTrace);
+        }
+    }
+    return true;
+}
+
+// <filesDir>/models/<file> -> <filesDir>
+std::string filesDirOf(const std::string & modelPath) {
+    const size_t slash = modelPath.rfind('/');
+    if (slash == std::string::npos) return std::string();
+    const size_t dirSlash = modelPath.rfind('/', slash - 1);
+    if (dirSlash == std::string::npos) return std::string();
+    return modelPath.substr(0, dirSlash);
+}
+
 int decodeChunk(llama_context * ctx, const llama_token * tokens, int count,
                 int startPos, bool logitsOnLast) {
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
@@ -361,6 +402,10 @@ void freeEngineLocked() {
         g.model = nullptr;
     }
     g.cachedTokens.clear();
+    if (g_moeTrace != nullptr) {
+        fclose(g_moeTrace);
+        g_moeTrace = nullptr;
+    }
     g.nCtx = 0;
     if (g.backendReady) {
         llama_backend_free();
@@ -474,6 +519,16 @@ Java_com_universalllm_app_Native_loadModel(JNIEnv * env, jobject /*thiz*/,
         ctxParams.type_v = cfg.kvType;
         if (cfg.dumpNodes) {
             ctxParams.cb_eval = nodeDumpCallback;
+            ctxParams.cb_eval_user_data = nullptr;
+        } else if (cfg.traceMoe) {
+            if (g_moeTrace == nullptr) {
+                const std::string dir = filesDirOf(modelPath);
+                if (!dir.empty()) {
+                    g_moeTrace = fopen((dir + "/moe-trace.txt").c_str(), "a");
+                    if (g_moeTrace != nullptr) setvbuf(g_moeTrace, nullptr, _IOLBF, 0);
+                }
+            }
+            ctxParams.cb_eval = moeTraceCallback;
             ctxParams.cb_eval_user_data = nullptr;
         }
         ctxParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;

@@ -40,6 +40,8 @@ object NativeEngine {
         val noRepack: Boolean = false,
         /** v2 E1 research: log every graph node name/op through cb_eval instead of running. */
         val dumpNodes: Boolean = false,
+        /** v2 E2 research: append per-layer selected expert ids to <filesDir>/moe-trace.txt. */
+        val traceMoe: Boolean = false,
     )
 
     data class LoadResult(
@@ -98,6 +100,7 @@ object NativeEngine {
             "verbose" to config.verbose,
             "noRepack" to config.noRepack,
             "dumpNodes" to config.dumpNodes,
+            "traceMoe" to config.traceMoe,
         )
         val reply = Json.parse(Native.loadModel(path, configJson))
         requireOk(reply, "loadModel")
