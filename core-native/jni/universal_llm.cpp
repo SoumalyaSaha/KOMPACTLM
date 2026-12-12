@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -439,7 +440,13 @@ Java_com_universalllm_app_Native_loadModel(JNIEnv * env, jobject /*thiz*/,
         ctxParams.n_threads_batch = cfg.nThreadsBatch;
         ctxParams.type_k = cfg.kvType;
         ctxParams.type_v = cfg.kvType;
-        ctxParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        // EXPERIMENT (Vulkan on Adreno 710 / Vulkan 1.1): the driver returns
+        // VK_ERROR_UNKNOWN when compiling the flash-attention compute pipeline, so
+        // do not let llama.cpp select the FA path. FA is also required for a
+        // quantised V cache, so use F16 KV in this experimental configuration.
+        ctxParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        ctxParams.type_k = GGML_TYPE_F16;
+        ctxParams.type_v = GGML_TYPE_F16;
 
         bool kvFallback = false;
         g.ctx = llama_init_from_model(g.model, ctxParams);
@@ -690,6 +697,9 @@ Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
         }
         json += "]}";
         return toJava(env, json);
+    } catch (const std::exception & e) {
+        __android_log_print(ANDROID_LOG_ERROR, "ULLM-native", "generate exception: %s", e.what());
+        return toJava(env, errorJson("native generate failed"));
     } catch (...) {
         return toJava(env, errorJson("native generate failed"));
     }
