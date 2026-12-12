@@ -1548,3 +1548,53 @@ Repack-off costs ~45 % decode on this model, well past the design's 10 % line - 
 repack-ON only wins because it caches the expert pool in anon (~3.5 GB during generation),
 which is exactly what streaming cannot afford; 128-token repack-ON runs did not complete.
 This is a product decision to surface: repack-off for streaming, repack-on for resident.
+
+### 13.6 Inkling 2 Mini (UD-IQ2_XXS) - measurement run (2026-12-12)
+
+Gate zero: `inkling2_loop` IS supported by the pin (`LLM_ARCH_INKLING2_LOOP`,
+llama-arch.cpp:193), so no pin bump was needed. File `Inkling-2-Mini-UD-IQ2_XXS.gguf`
+from unsloth/Inkling-2-Mini-GGUF, 8,486,237,632 B (verified byte-for-byte after a
+first truncated copy).
+
+**Header (SMOKE_INSPECT).** `arch=inkling2_loop`, 744 tensors, 8,474,257,664 tensor bytes.
+The file uses Q2_0, which our parser rejected until the 0..43 type-range fix (ggml type
+42). Expert pool (all `*_exps` tensors): **7,251,316,736 B** - Q2_0 1,624,375,296;
+NVFP4 1,337,720,832; IQ2_XXS 1,226,244,096; IQ2_XS 1,178,468,352; IQ2_S 1,088,225,280;
+IQ1_S 796,262,400; F32 20,480. Hot set (everything else): **1,222,940,928 B** - IQ4_XS
+492,106,752; Q8_0 383,219,712; F32 147,523,584; Q6_K 99,912,960; Q5_K 50,890,752;
+Q4_K 37,324,800; IQ3_XXS 8,128,512; BF16 3,833,856. Every block carries `loop_*`
+control tensors (`loop_q/k/v/ffn_ctrl_down|forget|gain`, `loop_msg_query`); blocks 11 and
+17 are full-attention blocks (41 tensors, extra `attn_*_inp_norm`/`*_conv_proj`).
+
+**Loop-node check.** Single-token decode traced: 1,344 visits = 28 tokens x 48 layers,
+every layer's `ffn_moe_topk-<il>` fires exactly **once per token** (decode pass is a
+strict 0..47 sequence). Looped layers do not re-enter the topk node under the same name,
+so loop reuse needs no special naming case; the loop is driven inside a block by its
+`loop_*` tensors.
+
+**Repack A/B, ctx 4096, prompt 27 tok, 1 token** (RssAnon at load / after token):
+
+| | load | anon at load | anon after token | read_bytes |
+|---|---|---|---|---|
+| repack ON | 9,611.3 ms | 1,017,012 kB | 645,784 kB | 32,678,133,760 |
+| repack OFF | 7,400.4 ms | 515,400 kB | 123,240 kB | 48,606,265,344 |
+
+Repack costs ~0.5 GB anon here (less than OLMoE's 1.5-2.9 GB, consistent with only part
+of the expert pool being repacked), and repack-off reads more from flash (48.6 vs 32.7 GB
+for the same 28-token work).
+
+**Single-token baseline, ctx 512:** load 7,478.9 ms; prefill 20,002.6 ms for 27 tok
+(1.35 tok/s); decode 5,046.6 ms (0.198 tok/s); 42,775 major faults; 16,618,729,472 B read.
+
+**Benchmark (ctx 4096, repack off, app SMOKE harness; device `e3e8175b`):**
+
+| Run | prompt | prefill | decode | tok/s | read_bytes | majflt (delta) |
+|---|---|---|---|---|---|---|
+| 384 tokens generated | 35 | 12,326.5 ms | 312,743.0 ms | **1.228** | 403,094,515,712 (~1.05 GB/token) | 1,008,471 (~2,626/token) |
+| ~1K prompt (630 tok), 1 token | 630 | **129,376.0 ms (4.87 tok/s prefill)** | 2,260.0 ms | 0.442 | 433,400,197,120 | 2,901,459 (cumulative) |
+
+Load for the 384-token run: 7,475 ms, ctx 4096; RssAnon 516,600 kB, RssFile 2,797,424 kB.
+After generation: rss 2,880,304 kB (anon 85,744 + file 2,781,976). MemAvailable floor was
+not sampled during the run `[U]`.
+Decode 1.23 tok/s is inside the expected 1-2.5 tok/s band that was pre-registered for a
+streamed model before E2, and the output is coherent (haiku sequence, PASS).
