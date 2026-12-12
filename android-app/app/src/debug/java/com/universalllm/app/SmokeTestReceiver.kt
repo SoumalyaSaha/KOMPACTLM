@@ -301,6 +301,9 @@ class SmokeTestReceiver : BroadcastReceiver() {
                         dumpNodes = intent.getBooleanExtra("dumpNodes", false),
                         nCtx = intent.getIntExtra("nCtx", 512),
                         traceMoe = intent.getBooleanExtra("traceMoe", false),
+                        reasoning = com.universalllm.app.engine.reasoning.ReasoningEffort.valueOf(
+                            (intent.getStringExtra("reasoning") ?: "default").uppercase(),
+                        ),
                     )
                     ACTION_SMOKE_CYCLE -> runCycle(context, model, cycles)
                     ACTION_SMOKE_SUSTAIN -> runSustain(context, model, seconds)
@@ -342,6 +345,8 @@ class SmokeTestReceiver : BroadcastReceiver() {
         dumpNodes: Boolean = false,
         nCtx: Int = 512,
         traceMoe: Boolean = false,
+        reasoning: com.universalllm.app.engine.reasoning.ReasoningEffort =
+            com.universalllm.app.engine.reasoning.ReasoningEffort.DEFAULT,
     ) {
         val started = SystemClock.elapsedRealtime()
         val model = resolveModel(context, path)
@@ -382,7 +387,11 @@ class SmokeTestReceiver : BroadcastReceiver() {
         val text = StringBuilder()
         val stats = NativeEngine.generate(
             messages = listOf(NativeEngine.Message("user", prompt)),
-            params = NativeEngine.Params(maxTokens = maxTokens, temperature = 0.0f),
+            params = NativeEngine.Params(
+                maxTokens = maxTokens,
+                temperature = 0.0f,
+                reasoningEffort = reasoning,
+            ),
         ) { piece -> text.append(piece) }
 
         Log.i(

@@ -189,6 +189,7 @@ struct GenConfig {
     int repeatLastN = 64;
     uint32_t seed = LLAMA_DEFAULT_SEED;
     bool ignoreEos = false; // benchmark-only: keep generating past EOG
+    std::string reasoningEffort = "default"; // default|off|low|medium|high
 };
 
 struct Message {
@@ -237,6 +238,7 @@ bool parseGenerateRequest(const std::string & messagesJson,
     if (const ullm::Json * v = params.get("repeatLastN")) cfg.repeatLastN = v->integer(cfg.repeatLastN);
     if (const ullm::Json * v = params.get("seed")) cfg.seed = static_cast<uint32_t>(v->num(static_cast<double>(cfg.seed)));
     if (const ullm::Json * v = params.get("ignoreEos")) cfg.ignoreEos = v->booleanOr(false);
+    if (const ullm::Json * v = params.get("reasoningEffort")) cfg.reasoningEffort = v->str("default");
 
     cfg.maxTokens = std::max(1, std::min(cfg.maxTokens, 8192));
     return true;
@@ -371,6 +373,41 @@ std::string filesDirOf(const std::string & modelPath) {
     return modelPath.substr(0, dirSlash);
 }
 
+// ---- reasoning throttle (v2) -------------------------------------------------------------
+// The chat template is the first control; the think-token budget is the fallback and the
+// level enforcer where the template has no levels. -1 = no budget (template decides).
+
+int thinkBudgetFor(const std::string & effort) {
+    if (effort == "off") return 0;
+    if (effort == "low") return 128;
+    if (effort == "medium") return 512;
+    if (effort == "high") return 2048;
+    return -1;
+}
+
+// Finds the vocabulary's think-open/close tokens (e.g. " thinking" / ""). Null when
+// the model has none, in which case only the template can control reasoning.
+void findThinkTokens(const llama_vocab * vocab, llama_token & open, llama_token & close) {
+    open = LLAMA_TOKEN_NULL;
+    close = LLAMA_TOKEN_NULL;
+    const int n = llama_vocab_n_tokens(vocab);
+    char buf[256];
+    for (int i = 0; i < n; ++i) {
+        const int len = llama_token_to_piece(vocab, i, buf, sizeof(buf), 0, false);
+        if (len <= 0 || len >= static_cast<int>(sizeof(buf))) continue;
+        const std::string piece(buf, static_cast<size_t>(len));
+        if (piece.find("think") == std::string::npos) continue;
+        const size_t lt = piece.find('<');
+        if (lt == std::string::npos) continue;
+        const std::string tail = piece.substr(lt);
+        if (tail.rfind("</", 0) == 0) {
+            if (close == LLAMA_TOKEN_NULL) close = i;
+        } else if (open == LLAMA_TOKEN_NULL) {
+            open = i;
+        }
+    }
+}
+
 int decodeChunk(llama_context * ctx, const llama_token * tokens, int count,
                 int startPos, bool logitsOnLast) {
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
@@ -446,6 +483,20 @@ std::string emitPiece(JNIEnv * env, const llama_vocab * vocab, llama_token token
 } // namespace
 
 // ---- JNI entry points -------------------------------------------------------------------
+
+// The loaded model's chat template, so Kotlin can detect reasoning capability without
+// hardcoding model names. Empty string when no model is loaded.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_universalllm_app_Native_chatTemplate(JNIEnv * env, jobject /*thiz*/) {
+    try {
+        std::lock_guard<std::mutex> lock(g.mu);
+        if (g.model == nullptr) return toJava(env, "");
+        const char * tmpl = llama_model_chat_template(g.model, nullptr);
+        return toJava(env, tmpl != nullptr ? tmpl : "");
+    } catch (...) {
+        return toJava(env, "");
+    }
+}
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_universalllm_app_Native_version(JNIEnv * env, jobject /*thiz*/) {
@@ -631,6 +682,18 @@ Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
         int dropped = 0;
         std::vector<llama_token> promptTokens;
         {
+            // OFF on a template with an on/off switch: use the model's own marker.
+            if (cfg.reasoningEffort == "off") {
+                const char * tmpl = llama_model_chat_template(g.model, nullptr);
+                if (tmpl != nullptr && std::string(tmpl).find("enable_thinking") != std::string::npos) {
+                    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+                        if (it->role == "user") {
+                            it->content += " /no_think";
+                            break;
+                        }
+                    }
+                }
+            }
             std::string prompt;
             bool fallback = false;
             if (!applyChatTemplate(g.model, messages, prompt, fallback, error)) {
@@ -740,6 +803,12 @@ Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
         }
 
         // ---- decode loop --------------------------------------------------------------
+        const int thinkBudget = thinkBudgetFor(cfg.reasoningEffort);
+        llama_token thinkOpen = LLAMA_TOKEN_NULL;
+        llama_token thinkClose = LLAMA_TOKEN_NULL;
+        if (thinkBudget >= 0) findThinkTokens(vocab, thinkOpen, thinkClose);
+        bool inThink = false;
+        int thinkCount = 0;
         int generated = 0;
         const Clock::time_point decodeStart = Clock::now();
         double lastSampleMs = 0.0;
@@ -778,6 +847,30 @@ Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
             // Cache the token only once it is really in the KV.
             g.cachedTokens.push_back(token);
             nPast++;
+
+            // Reasoning budget: force-close the think block at the budget. Always a whole
+            // token (the vocabulary's own close token), never a truncated token.
+            if (thinkBudget >= 0 && thinkClose != LLAMA_TOKEN_NULL) {
+                if (token == thinkOpen) {
+                    inThink = true;
+                    thinkCount = 0;
+                } else if (token == thinkClose) {
+                    inThink = false;
+                } else if (inThink) {
+                    thinkCount++;
+                }
+                if (inThink && thinkCount >= thinkBudget) {
+                    emitPiece(env, vocab, thinkClose, sink, onTokenBytes);
+                    if (!env->ExceptionCheck()) {
+                        const int cret = decodeChunk(g.ctx, &thinkClose, 1, nPast, true);
+                        if (cret == 0) {
+                            g.cachedTokens.push_back(thinkClose);
+                            nPast++;
+                        }
+                    }
+                    inThink = false;
+                }
+            }
 
             // 5-second throughput windows: sustained tok/s, not a burst figure (§12 M2).
             const double elapsedMs = msSince(decodeStart);

@@ -18,6 +18,12 @@ object Native {
     external fun version(): String
 
     /**
+     * The loaded model's chat template ("" when no model is loaded), for reasoning
+     * capability detection in Kotlin. Never hardcode a model name for that decision.
+     */
+    external fun chatTemplate(): String
+
+    /**
      * Loads a GGUF model with mmap. [configJson] keys: nCtx, nBatch, nThreads, nThreadsBatch,
      * mlock, kvType ("q8_0" | "f16" | "q4_0").
      *

@@ -1,5 +1,6 @@
 package com.universalllm.app.engine.contract
 
+import com.universalllm.app.engine.reasoning.ReasoningEffort
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -65,6 +66,7 @@ data class SamplerParams(
     val repeatPenalty: Float = 1.1f,
     val maxTokens: Int = 2048,
     val seed: Int = -1,
+    val reasoningEffort: ReasoningEffort = ReasoningEffort.DEFAULT,
 )
 
 /**

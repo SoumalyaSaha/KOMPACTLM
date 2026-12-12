@@ -66,6 +66,9 @@ object NativeEngine {
          * throughput instead of stopping after one short answer. Never set from the UI path.
          */
         val ignoreEos: Boolean = false,
+        /** Reasoning throttle; DEFAULT preserves the template's own behaviour. */
+        val reasoningEffort: com.universalllm.app.engine.reasoning.ReasoningEffort =
+            com.universalllm.app.engine.reasoning.ReasoningEffort.DEFAULT,
     )
 
     data class GenStats(
@@ -146,6 +149,7 @@ object NativeEngine {
             "repeatLastN" to params.repeatLastN,
             "seed" to if (params.seed < 0) 0xFFFFFFFFL else params.seed.toLong(),
             "ignoreEos" to params.ignoreEos,
+            "reasoningEffort" to params.reasoningEffort.name.lowercase(),
         )
 
         val accumulator = Utf8Accumulator()
@@ -185,6 +189,9 @@ object NativeEngine {
     }
 
     fun version(): JsonValue = Json.parse(Native.version())
+
+    /** Chat template of the loaded model, or null. Used for reasoning capability detection. */
+    fun chatTemplate(): String? = Native.chatTemplate().ifBlank { null }
 
     private fun requireOk(reply: JsonValue, call: String) {
         if (!reply.bool("ok", false)) {

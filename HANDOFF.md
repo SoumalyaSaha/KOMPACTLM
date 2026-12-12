@@ -1691,3 +1691,33 @@ the bound as written does not hold. The two stages that grew are supersede (13 -
 render (10 -> 27 ms) - render includes the re-render loop that drops items one at a time until
 the block fits, which is O(n^2) in the number of dropped items. Next fix if the gate is
 adopted: single-pass render with a proportional drop, then supersede.
+
+### 15. Reasoning throttle hook (2026-12-12)
+
+`engine/reasoning/Reasoning.kt`: `ReasoningEffort { DEFAULT, OFF, LOW, MEDIUM, HIGH }`,
+`ReasoningMechanism { TEMPLATE_ONOFF, TEMPLATE_LEVELS, TOKEN_BUDGET }`,
+`ReasoningCapability(mechanism, supportsLevels, source)` and
+`ReasoningCapabilityDetector` - detection reads the chat template (and optional metadata),
+never the model name: `reasoning_effort` -> levels, `enable_thinking` -> on/off, a bare
+`think` marker -> budget, unknown -> budget with `source=unknown`. `thinkBudget`:
+DEFAULT -1, OFF 0, LOW 128, MEDIUM 512, HIGH 2048.
+
+Wiring: `SamplerParams.reasoningEffort` (contract, additive, default preserves behaviour)
+-> `NativeEngine.Params` -> `paramsJson.reasoningEffort` -> native `GenConfig`.
+Native `generate`: OFF + a template containing `enable_thinking` appends ` /no_think` to the
+last user turn (Qwen3/Qwen3.5 style); the think-open/close tokens are found in the vocabulary
+and the think block is force-closed at the budget with the vocabulary's own close token,
+decoded into the KV - never a truncated token. `Native.chatTemplate()` feeds the detector.
+
+Tests: 199/199 host (6 new: on/off, levels, bare marker, unknown, metadata, budget mapping).
+
+Device benchmark, Inkling, ctx 1024, maxTokens 32, greedy:
+
+```text
+LOW: prompt=36 generated=32 prefill=13,818.5 ms decode=29,934.5 ms tokPerSec=1.069
+     text: "The capital of France is Paris.<|im_end|>..."
+```
+
+LOW answered directly and coherently. The DEFAULT run's stats line was lost from the logcat
+ring buffer before it could be read (its text stream began with a think block), so the
+DEFAULT-vs-LOW numbers are incomplete `[U]` and must be re-run.
