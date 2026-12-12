@@ -1379,6 +1379,16 @@ driver/build, so the indirect call faults. This is a **backend/driver compatibil
 not an offload-tuning problem**; nothing was benchmarked and no speedup is claimed. `main`
 stays CPU-only. Details: `C:\Projects\universal-llm-vulkan\VULKAN_EXPERIMENT.md`.
 
+**Clean-install re-test (requested after a suspected stale APK).** Uninstalled the app
+completely, installed the Vulkan APK fresh, and pushed the official
+`unsloth/Qwen3.5-0.8B-GGUF` `Qwen3.5-0.8B-Q4_K_M.gguf` (532,517,120 B,
+SHA-256 `bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517`). The app launched,
+then crashed at 6 s in the **same** stack (`vk::Device::getBufferAddress` -> 
+`ggml_vk_create_buffer_device` -> `ggml_vk_init_iq_grids` -> `load_tensors`). There was no
+prefill and therefore no Vulkan prefill/decode number. The **same model on the CPU release
+build loads (30,976 ctx) and generated a reply**, so the failure is the Vulkan backend/driver
+path, not the APK installation or the GGUF file.
+
 **GPU tiering reality.** Android phones are UMA: the Adreno GPU has no separate VRAM pool to
 migrate layers into. llama.cpp assigns tensors with `n_gpu_layers`; it does not dynamically
 move layers between GPU, RAM, and storage mid-generation. Storage "streaming" is the existing
