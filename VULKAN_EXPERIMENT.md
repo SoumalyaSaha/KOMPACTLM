@@ -54,11 +54,25 @@ Fatal signal 11 (SIGSEGV), fault addr 0x0, in DefaultDispatch
   #06 llama_model_base::load_tensors
 ```
 
-The dynamic Vulkan dispatch entry for `vkGetBufferDeviceAddress` is null on this
-driver/build, so the indirect call faults. This is a backend/driver compatibility
-failure, not an offload-tuning issue. **No Vulkan speed or correctness benchmark
-exists, and this branch must not be merged.** Reproduce with the same environment
-variables; the host paths are machine-local and are not committed.
+**Corrected root cause: this is a ggml symbol/version-check bug, not a driver fault
+(2026-12-12).** A host Vulkan probe run on the phone shows the driver is fine:
+
+```text
+device: Adreno (TM) 710  apiVersion=1.1.128          # device is Vulkan 1.1
+extensions: 90, VK_KHR_buffer_device_address=YES
+core name vkGetBufferDeviceAddress    : NULL         # always, even with BDA enabled
+ext  name vkGetBufferDeviceAddressKHR : NON-NULL      # when the extension is enabled
+vkGetBufferDeviceAddressKHR -> 0x4000028000  (NON-ZERO, BDA WORKS)
+```
+
+`ggml_vk_instance_init` gates on `vk::enumerateInstanceVersion()`; the Android loader
+reports **1.4.0**, so the 1.2 check passes, but the physical device is only **1.1.128**.
+ggml therefore calls the Vulkan-1.2-core `vkGetBufferDeviceAddress`, which is null on a
+1.1 device, and never enables `VK_KHR_buffer_device_address`. The null indirect call
+faults in `ggml_vk_create_buffer_device`. The fix is to enable the extension and resolve
+`vkGetBufferDeviceAddressKHR` when the physical-device `apiVersion < 1.2`. **It has not
+been patched or benchmarked; no Vulkan speed/correctness number exists and this branch
+must not be merged.** The driver itself can do BDA (probe returned a real address).
 
 **Clean-install control (2026-12-12).** Uninstalled KOMPACTLM, installed this
 branch's signed APK fresh, pushed `Qwen3.5-0.8B-Q4_K_M.gguf` from
