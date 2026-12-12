@@ -140,6 +140,58 @@ class CompressionGatesTest {
         assertEquals(block.renderedText, secondRun.block.renderedText)
     }
 
+    /** Adversarial corpus: near-duplicates, a long paste, correction chains, non-English punctuation. */
+    private fun adversarialCorpus(): List<ChatTurn> {
+        val turns = ArrayList<ChatTurn>()
+        var id = 100L
+        fun add(role: Role, text: String) { turns.add(turn(id++, role, text)) }
+
+        // Near-duplicate constraints that differ only in a number (must not collapse via dedup).
+        add(Role.USER, "must keep the KV cache under 512 MiB at all times")
+        add(Role.USER, "must keep the KV cache under 768 MiB at all times")
+        add(Role.USER, "must keep the KV cache under 512 MiB at all times")
+        // Correction chain A -> B -> C; only C may render.
+        add(Role.USER, "the default guardrail is Off")
+        add(Role.ASSISTANT, filler("guardrail background"))
+        add(Role.USER, "correction: the default guardrail is Balanced, not Off")
+        add(Role.USER, "correction: actually the default guardrail is Strict")
+        // Long paste with embedded signatures, errors and constants.
+        val paste = buildString {
+            append("```kotlin\n")
+            repeat(25) { i ->
+                append("fun processBlock$i(input: Tensor, weights: FloatArray): Tensor { return input }\n")
+            }
+            append("class StreamingScheduler(cache: Cache, budget: Long)\n")
+            append("const val MAX_PINNED_SLICES = 384\n")
+            append("E GL_OUT_OF_MEMORY: allocation of 128 MiB failed\n")
+            append("```")
+        }
+        add(Role.ASSISTANT, paste)
+        // Non-English punctuation (CJK and Devanagari sentence enders).
+        add(Role.USER, "约束：上下文不得超过六百个 token。必须保留来源信息！这是最终决定？")
+        add(Role.USER, "अवरोध: स्मृति 600 टोकन से अधिक नहीं होनी चाहिए। यह अंतिम निर्णय है।")
+        // Bulk background to force eviction.
+        repeat(20) { add(Role.ASSISTANT, filler("adversarial $it")) }
+        return turns
+    }
+
+    @Test
+    fun adversarialCorpusStillMeetsTheGates() = runBlocking {
+        val turns = adversarialCorpus()
+        val compressor = DeterministicContextCompressor(counter)
+        for (t in turns) compressor.indexTurn(t)
+        val result = compressor.maybeCompress(request(turns)) as CompressionResult.Compressed
+        val rendered = result.block.renderedText
+
+        assertTrue("rendered ${result.block.renderedTokens}", result.block.renderedTokens <= 600)
+        assertTrue("Strict correction missing", rendered.contains("Strict"))
+        assertFalse("stale Off rendered", rendered.contains("guardrail is Off"))
+        assertFalse("stale Balanced rendered", rendered.contains("guardrail is Balanced"))
+        assertTrue("MAX_PINNED_SLICES missing", rendered.contains("MAX_PINNED_SLICES"))
+        assertEquals(0, result.block.items.count { it.text.contains("guardrail is Off") })
+        println("adversarial blockTokens=${result.block.renderedTokens} stages=${compressor.lastStageMs}")
+    }
+
     @Test
     fun smallContextIsRefusedWithAWarning() = runBlocking {
         val turns = corpus()

@@ -648,9 +648,10 @@ class DeterministicContextCompressor(
                 // Sharing an anchor alone is not enough: the later unit must also differ in
                 // polarity, or give a different value for the same named quantity.
                 if (polarityDiff || (numericDiff && sameKey)) {
+                    // No break: a correction supersedes every conflicting earlier item of
+                    // the same subject (A -> B -> C must leave only C rendered).
                     pool[i] = earlier.copy(supersededBy = later.id)
                     count++
-                    break
                 }
             }
         }
@@ -662,7 +663,8 @@ class DeterministicContextCompressor(
 
     private fun anchors(text: String): Set<String> =
         (ENTITY.findAll(text).map { it.value.lowercase(Locale.ROOT) } +
-            NUMERIC.findAll(text).map { it.value }).toSet()
+            NUMERIC.findAll(text).map { it.value } +
+            SUBJECT.findAll(text).map { it.groupValues[1].lowercase(Locale.ROOT) }).toSet()
 
     private fun assignSection(c: Candidate): Candidate {
         val section = when {
@@ -982,6 +984,8 @@ class DeterministicContextCompressor(
             "\\b(?:[A-Z][a-zA-Z0-9]+|[A-Za-z_]*\\d[A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+)\\b",
         )
         private val NUM_KEY = Regex("\\b([A-Za-z_][\\w.]*)\\s*(?:=|<=|>=|≤|≥|<|>)\\s*[-+]?\\d")
+        /** Assignment subject: "guardrail is Off", "budget = 600" -> guardrail, budget. */
+        private val SUBJECT = Regex("\\b([A-Za-z_][\\w.]*)\\s+(?:is|are|was|were|=|<=|>=|≤|≥|<|>)\\s+")
         private val NUMERIC = Regex("\\b\\d+(?:\\.\\d+)?\\b")
     }
 }
