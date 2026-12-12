@@ -89,10 +89,25 @@ data class LoadConfig(
     val guardrail: String = "Balanced",
     /** `q8_0` (default) or `q4_0` / `f16`. */
     val kvType: String = "q8_0",
+    /** The user confirmed the streamed (slow) tier after a `NeedsConfirmation` event. */
+    val allowStreamed: Boolean = false,
 )
 
 sealed interface LoadState {
     data class Loading(val path: String) : LoadState
+
+    /**
+     * The model fits only as a streamed (slow) tier: the UI must confirm before loading.
+     * Nothing has been loaded or freed at this point, so cancel leaves the previous model
+     * state untouched. Confirm by calling `loadModel` again with `LoadConfig.allowStreamed`.
+     */
+    data class NeedsConfirmation(
+        val path: String,
+        val label: String,
+        val speedClass: String,
+        val streamedMarginBytes: Long,
+        val explanation: String,
+    ) : LoadState
 
     data class Loaded(
         val path: String,

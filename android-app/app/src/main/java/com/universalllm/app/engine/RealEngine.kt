@@ -147,6 +147,17 @@ class RealEngine(
             if (!plan.canLoad) {
                 return LoadState.Failed(plan.userLabel, plan.explanation)
             }
+            // Streamed tier needs explicit consent. Return before touching native state so
+            // a cancel keeps the previous model exactly as it was.
+            if (plan.requiresConfirmation && !config.allowStreamed) {
+                return LoadState.NeedsConfirmation(
+                    path = path,
+                    label = plan.userLabel,
+                    speedClass = plan.speedClass,
+                    streamedMarginBytes = plan.streamedMarginBytes,
+                    explanation = plan.explanation,
+                )
+            }
             val requested = config.nCtx
             if (requested != null && requested > plan.autoFitCtx) {
                 return LoadState.Failed(

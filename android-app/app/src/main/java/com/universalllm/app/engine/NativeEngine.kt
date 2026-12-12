@@ -132,6 +132,9 @@ object NativeEngine {
         params: Params = Params(),
         onToken: (String) -> Unit,
     ): GenStats {
+        if (messages.isEmpty()) {
+            android.util.Log.e("ULLM", "BUG: NativeEngine.generate called with no messages", Exception("empty messages"))
+        }
         require(messages.isNotEmpty()) { "messages must not be empty" }
 
         val messagesJson = Json.obj(

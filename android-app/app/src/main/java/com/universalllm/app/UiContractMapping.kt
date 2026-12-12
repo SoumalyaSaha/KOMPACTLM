@@ -5,8 +5,14 @@ import com.universalllm.app.engine.contract.LoadConfig
 import com.universalllm.app.engine.contract.ModelDefaults
 import com.universalllm.app.engine.contract.SamplerParams
 
-internal fun ModelDefaults.uiLoadConfig(requestedContext: Int? = null) =
-  LoadConfig(nCtx = requestedContext, nThreads = threads.takeIf { it > 0 }, guardrail = guardrail, kvType = kvType)
+internal fun ModelDefaults.uiLoadConfig(requestedContext: Int? = null, allowStreamed: Boolean = false) =
+  LoadConfig(
+    nCtx = requestedContext,
+    nThreads = threads.takeIf { it > 0 },
+    guardrail = guardrail,
+    kvType = kvType,
+    allowStreamed = allowStreamed,
+  )
 
 internal fun ModelDefaults.uiSampler(temperatureOverride: Float?, topPOverride: Float?, topKOverride: Int?) =
   SamplerParams(

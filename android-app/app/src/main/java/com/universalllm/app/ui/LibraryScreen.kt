@@ -63,6 +63,33 @@ fun LibraryScreen(
   }
   val notice by vm.notice.collectAsStateWithLifecycle()
   val busy by vm.busy.collectAsStateWithLifecycle()
+  val confirmCandidate by vm.confirmCandidate.collectAsStateWithLifecycle()
+
+  // Streamed tier consent: rendered from the planner's NeedsConfirmation event.
+  confirmCandidate?.let { candidate ->
+    AlertDialog(
+      onDismissRequest = { vm.cancelStreamedLoad() },
+      title = { Text("Load a slow model?") },
+      text = {
+        Column {
+          Text(candidate.label)
+          if (candidate.speedClass.isNotEmpty()) Text("Estimated speed: ${candidate.speedClass}")
+          Text("Free RAM after load: ~${"%.1f".format(candidate.streamedMarginBytes / 1e9)} GB")
+          Text(
+            "Weights stream from storage while it runs. Keep prompts short - " +
+              "prefill touches the whole expert pool."
+          )
+          Text(candidate.explanation, style = MaterialTheme.typography.bodySmall)
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = { vm.confirmStreamedLoad() }) { Text("Load anyway") }
+      },
+      dismissButton = {
+        TextButton(onClick = { vm.cancelStreamedLoad() }) { Text("Cancel") }
+      },
+    )
+  }
 
   val shown = remember(models, filter) {
     if (filter.isBlank()) models
