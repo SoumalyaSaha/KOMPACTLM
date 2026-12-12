@@ -56,6 +56,9 @@ class SmokeTestReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
+        // Turnip spike: a broadcast can start this process without MainActivity, so open
+        // the bundled driver before any Vulkan use. No-op when the driver is absent.
+        runCatching { Native.prepareTurnip(context.filesDir.absolutePath) }
         if (action == ACTION_SMOKE_CANCEL) {
             // Lock-free flag flip; safe while a generation is running on another thread.
             NativeEngine.cancel()
@@ -132,6 +135,21 @@ class SmokeTestReceiver : BroadcastReceiver() {
                 } catch (t: Throwable) { Log.e(TAG, "TELEMETRY failed: ${t.message}") }
                 finally { engine.close() }
             }, "ullm-telemetry").start()
+            return
+        }
+        if (action == ACTION_SMOKE_TURNIP) {
+            val spv = intent.getStringExtra("spv") ?: ""
+            val driver = intent.getStringExtra("driver") ?: "libvulkan_freedreno.so"
+            Thread({
+                try {
+                    val nativeLibDir = context.applicationInfo.nativeLibraryDir
+                    // adrenotools concatenates dir + name directly: trailing slash required.
+                    val result = Native.probeTurnip(nativeLibDir, context.filesDir.absolutePath + "/", driver, spv)
+                    Log.i(TAG, "TURNIP probe=$result")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "TURNIP failed: ${t.javaClass.simpleName}: ${t.message}", t)
+                }
+            }, "ullm-turnip").start()
             return
         }
         if (action == ACTION_SMOKE_EJECT) {
@@ -764,5 +782,6 @@ class SmokeTestReceiver : BroadcastReceiver() {
         const val ACTION_SMOKE_ENGINE = "com.universalllm.app.SMOKE_ENGINE"
         const val ACTION_SMOKE_EJECT = "com.universalllm.app.SMOKE_EJECT"
         const val ACTION_SMOKE_TELEMETRY = "com.universalllm.app.SMOKE_TELEMETRY"
+const val ACTION_SMOKE_TURNIP = "com.universalllm.app.SMOKE_TURNIP"
     }
 }

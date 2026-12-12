@@ -54,6 +54,39 @@ All of this was verified on the device.
 5. Flash attention also fails to compile (`flash_attn_f32_f16`), so the
    experiment disables FA (and uses F16 KV, which non-FA requires).
 
+## Turnip spike (2026-12-12) - runs, but slower than CPU
+
+Bundled Mesa Turnip via libadrenotools (bylaws, BSD-2), driver package
+`Turnip-v27.0.0-20261212-r2-710-720-Test.zip` from The412Banner/Banners-Turnip
+(explicitly experimental for the Adreno 710; its meta.json recommends sysmem mode and
+says it is unverified on real hardware). The app loads `libvulkan_freedreno.so` from
+`filesDir` at startup (before ggml's one-shot Vulkan instance init) and ggml resolves
+its instance procs from that handle (patch 0004).
+
+Probe on device (`SMOKE_TURNIP`, matmul_quant_f32_f16acc.spv):
+
+```text
+device "Turnip Adreno (TM) 710", apiVersion 1.4.370 (4211058),
+driver "turnip Mesa driver", Mesa 27.0.0-devel, conformance 1.4.1,
+extensions 173, feat16=1 float16=1 int8=1 8bit=1 bda=1,
+createDevice=0, createComputePipeline = 0 (OK)
+```
+
+The same shader returns -13 on the vendor driver. So Turnip fixes correctness:
+quantised models run on the GPU.
+
+Performance (Qwen3.5-0.8B Q4_K_M, ctx 512, FA off, F16 KV, 384 tokens, same build as
+the CPU baseline):
+
+| Path | prefill | decode |
+|---|---|---|
+| CPU | 354 ms / 22 tok = **62.1 tok/s** | **16.83 tok/s** |
+| Turnip Vulkan (all layers GPU) | 3005 ms / 22 tok = **7.3 tok/s** | **7.09 tok/s** |
+
+That is 0.12x CPU on prefill and 0.42x on decode. Per the spike's own rule (commit only
+on a clear margin), **the GPU path is not adopted**: Turnip buys compatibility, not
+speed, on this device. Work is kept on `experiment/vulkan-gpu` only.
+
 ## Why OpenCL was tried, and what happened
 
 Qualcomm's OpenCL 3.0 driver (`/vendor/lib64/libOpenCL.so`, listed in

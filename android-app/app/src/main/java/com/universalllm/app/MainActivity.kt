@@ -31,6 +31,10 @@ class MainActivity : ComponentActivity() {
         // directory is owned by shell and the app cannot traverse it on some ROMs.
         getExternalFilesDir("models")?.mkdirs()
 
+        // Turnip spike: must precede any Vulkan use (version() below initialises ggml's
+        // Vulkan instance exactly once). No-op when no bundled driver is present.
+        runCatching { Native.prepareTurnip(filesDir.absolutePath) }
+
         val info = runCatching { Native.version() }
             .getOrElse { "JNI failure: ${it::class.java.simpleName}: ${it.message}" }
         Log.i(TAG, "engine version: $info")

@@ -95,7 +95,9 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            // Turnip spike: libadrenotools requires legacy packaging so the hook .so
+            // files are extracted into nativeLibraryDir where its namespace dlopen finds them.
+            useLegacyPackaging = true
             // EXPERIMENT (Adreno OpenCL): the native build links against the
             // device's /vendor/lib64/libOpenCL.so (pulled to the build host).
             // AGP would otherwise copy that vendor library into the APK, where

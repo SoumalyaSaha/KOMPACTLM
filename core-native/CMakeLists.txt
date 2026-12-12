@@ -40,7 +40,7 @@ set(LLAMA_CURL                 OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_IS_DEV         OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP                OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE                OFF CACHE BOOL "" FORCE)
-set(GGML_VULKAN                OFF CACHE BOOL "" FORCE)  # experiment: OpenCL path below
+set(GGML_VULKAN                ON  CACHE BOOL "" FORCE)  # experiment: Turnip spike (backends isolated)
 set(GGML_BACKEND_DL            OFF CACHE BOOL "" FORCE)
 
 # EXPERIMENT (Adreno OpenCL): the Vulkan 1.1 driver on the Adreno 710 rejects
@@ -50,7 +50,7 @@ set(GGML_BACKEND_DL            OFF CACHE BOOL "" FORCE)
 # kernels for Q4_0/Q4_K/Q6_K/Q8_0. Enable that backend for this experiment.
 # The header and library paths are supplied by the (Linux/Windows) build host
 # because the NDK does not ship OpenCL; see VULKAN_EXPERIMENT.md.
-set(GGML_OPENCL                     ON  CACHE BOOL "" FORCE)
+set(GGML_OPENCL                     OFF CACHE BOOL "" FORCE)  # Turnip spike: Vulkan only
 set(GGML_OPENCL_USE_ADRENO_KERNELS  ON  CACHE BOOL "" FORCE)
 # The binary-kernel DLL is only published for Windows-on-ARM; Android compiles
 # the same Adreno kernels from source, so never look for that library there.
@@ -69,12 +69,20 @@ endif()
 
 add_subdirectory(llama.cpp llama.cpp)
 
+# Turnip spike: bundled Mesa Turnip via libadrenotools (bylaws, BSD-2-Clause;
+# vendored source in core-native/adrenotools). Loads a custom
+# libvulkan_freedreno.so from the app's internal files dir, giving Vulkan 1.4
+# on the Adreno 710 where the vendor 1.1 driver cannot compile 8-bit shaders.
+# The hook .so files must land in the APK's lib dir (nativeLibraryDir), which
+# adrenotools_open_libvulkan dlopens from an android namespace.
+add_subdirectory(adrenotools adrenotools)
+
 # ---------------------------------------------------------------------------
 # JNI surface
 # ---------------------------------------------------------------------------
 add_library(universal_llm SHARED jni/universal_llm.cpp)
 
-target_link_libraries(universal_llm PRIVATE llama)
+target_link_libraries(universal_llm PRIVATE llama adrenotools)
 
 # liblog: llama.cpp's own logging goes to stderr, which Android discards for apps. It is
 # routed to logcat from the JNI layer so the load log is available as evidence (§6.4).

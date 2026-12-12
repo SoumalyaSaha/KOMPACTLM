@@ -1,8 +1,25 @@
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index f0b5442..af62b89 100644
+index f0b5442..8986857 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -822,6 +822,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
+@@ -1,5 +1,16 @@
+ #include "ggml-vulkan-common.h"
+ 
++#if defined(__ANDROID__)
++// EXPERIMENT (Turnip spike, patch 0004): if the app has pre-loaded a libvulkan
++// handle through libadrenotools with a bundled Mesa Turnip driver, route all
++// instance-level proc resolution through that handle instead of the system
++// loader (whose vendor Adreno 710 driver is Vulkan 1.1 and cannot compile
++// 8-bit-storage shaders). Weak symbol: absent on CPU/vendor builds.
++#include <dlfcn.h>
++#include <android/log.h>
++extern "C" __attribute__((weak)) void * ullm_turnip_libvulkan_handle();
++#endif
++
+ #define GGML_COMMON_DECL_CPP
+ #define GGML_COMMON_IMPL_CPP
+ #include "ggml-common.h"
+@@ -822,6 +833,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
      try {
          pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
      } catch (const vk::SystemError& e) {
@@ -10,7 +27,7 @@ index f0b5442..af62b89 100644
          std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
          throw;
      }
-@@ -4917,12 +4918,18 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -4917,12 +4929,18 @@ vk_device ggml_vk_get_device(size_t idx) {
          bool shader_float8_extension = false;
          bool workgroup_memory_explicit_layout_support = false;
          bool shader_clock_support = false;
@@ -29,7 +46,7 @@ index f0b5442..af62b89 100644
              } else if (strcmp("VK_KHR_shader_float16_int8", properties.extensionName) == 0) {
                  fp16_compute = true;
              } else if (strcmp("VK_NV_shader_sm_builtins", properties.extensionName) == 0) {
-@@ -5210,6 +5217,13 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5210,6 +5228,13 @@ vk_device ggml_vk_get_device(size_t idx) {
  
          last_struct = (VkBaseOutStructure *)&vk12_features;
  
@@ -43,7 +60,7 @@ index f0b5442..af62b89 100644
          VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR internally_synchronized_queues_features{};
          internally_synchronized_queues_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR;
          internally_synchronized_queues_features.pNext = nullptr;
-@@ -5754,6 +5768,60 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5754,6 +5779,60 @@ vk_device ggml_vk_get_device(size_t idx) {
  #endif
          device->name = GGML_VK_NAME + std::to_string(idx);
  
@@ -104,7 +121,7 @@ index f0b5442..af62b89 100644
          device_create_info
              .setFlags(vk::DeviceCreateFlags())
              .setQueueCreateInfos(device_queue_create_infos)
-@@ -5761,6 +5829,19 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5761,6 +5840,19 @@ vk_device ggml_vk_get_device(size_t idx) {
          device_create_info.setPNext(&device_features2);
          device->device = device->physical_device.createDevice(device_create_info);
  
@@ -124,3 +141,29 @@ index f0b5442..af62b89 100644
          if (device->device_fault) {
              device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
                  vkGetDeviceProcAddr(device->device, "vkGetDeviceFaultInfoEXT");
+@@ -6214,7 +6306,25 @@ void ggml_vk_instance_init() {
+     VK_LOG_DEBUG("ggml_vk_instance_init()");
+ 
+     // See https://github.com/KhronosGroup/Vulkan-Hpp?tab=readme-ov-file#extensions--per-device-function-pointers-
++#if defined(__ANDROID__)
++    {
++        PFN_vkGetInstanceProcAddr turnip_gipa = nullptr;
++        if (&ullm_turnip_libvulkan_handle != nullptr) {
++            if (void * turnip_handle = ullm_turnip_libvulkan_handle()) {
++                turnip_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(turnip_handle, "vkGetInstanceProcAddr"));
++            }
++        }
++        __android_log_print(ANDROID_LOG_INFO, "ULLM-native", "ggml_vulkan instance_init: turnip_gipa=%p weak_fn=%p", (void *) turnip_gipa, (void *) &ullm_turnip_libvulkan_handle);
++        if (turnip_gipa != nullptr) {
++            GGML_LOG_INFO("ggml_vulkan: using app-provided libvulkan handle (Turnip spike)\n");
++            ggml_vk_default_dispatcher_instance.init(turnip_gipa);
++        } else {
++            ggml_vk_default_dispatcher_instance.init(vkGetInstanceProcAddr);
++        }
++    }
++#else
+     ggml_vk_default_dispatcher_instance.init(vkGetInstanceProcAddr);
++#endif
+ 
+     // vkEnumerateInstanceVersion is Vulkan 1.1. A null value indicated Vulkan 1.0.
+     if (ggml_vk_default_dispatcher_instance.vkEnumerateInstanceVersion == nullptr) {

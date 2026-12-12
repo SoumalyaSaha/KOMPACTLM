@@ -33,6 +33,13 @@
 #include "json.h"
 #include "llama.h"
 
+// Turnip spike (experiment branch only): probe a bundled Mesa Turnip driver
+// through libadrenotools without touching the ggml loader yet.
+#include <dlfcn.h>
+#include <fstream>
+#include <vulkan/vulkan.h>
+#include "adrenotools/driver.h"
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -55,6 +62,14 @@ struct EngineState {
 };
 
 EngineState g;
+
+// Turnip spike: libvulkan handle pre-loaded through libadrenotools with the bundled
+// Mesa Turnip driver from filesDir. ggml-vulkan picks it up via the weak symbol
+// ullm_turnip_libvulkan_handle() (patch 0004). Null = vendor driver path.
+void * g_turnipHandle = nullptr;
+
+// NOTE: ullm_turnip_libvulkan_handle() is defined after the anonymous namespace
+// closes (external linkage), or ggml-vulkan's weak reference cannot bind to it.
 
 // ---- small helpers ----------------------------------------------------------------------
 
@@ -326,6 +341,43 @@ int decodeChunk(llama_context * ctx, const llama_token * tokens, int count,
     return ret;
 }
 
+// Turnip spike: pre-load libvulkan through libadrenotools when the bundled
+// driver <filesDir>/libvulkan_freedreno.so exists. Must run before ggml's
+// one-shot Vulkan instance init (it is called from Kotlin at app start, and
+// again from loadModel as a fallback). No-op when the driver is absent.
+bool ensureTurnip(const std::string & filesDir) {
+    if (g_turnipHandle != nullptr) return true;
+    const std::string driverPath = filesDir + "/libvulkan_freedreno.so";
+    struct stat st {};
+    if (::stat(driverPath.c_str(), &st) != 0) return false;
+
+    Dl_info info {};
+    if (!dladdr(reinterpret_cast<void *>(&ensureTurnip), &info) || info.dli_fname == nullptr) return false;
+    const std::string libPath = info.dli_fname;
+    const size_t libSlash = libPath.rfind('/');
+    if (libSlash == std::string::npos) return false;
+    const std::string nativeLibDir = libPath.substr(0, libSlash);
+
+    g_turnipHandle = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr,
+                                                nativeLibDir.c_str(), (filesDir + "/").c_str(),
+                                                "libvulkan_freedreno.so", nullptr, nullptr);
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "ULLM-native",
+                        "turnip spike: handle=%p nativeLibDir=%s filesDir=%s",
+                        g_turnipHandle, nativeLibDir.c_str(), filesDir.c_str());
+#endif
+    return g_turnipHandle != nullptr;
+}
+
+// Fallback: derive filesDir from the model path (<filesDir>/models/<file>).
+void ensureTurnipLocked(const std::string & modelPath) {
+    const size_t slash = modelPath.rfind('/');
+    if (slash == std::string::npos) return;
+    const size_t dirSlash = modelPath.rfind('/', slash - 1);
+    if (dirSlash == std::string::npos) return;
+    ensureTurnip(modelPath.substr(0, dirSlash));
+}
+
 void freeEngineLocked() {
     if (g.ctx != nullptr) {
         llama_free(g.ctx);
@@ -375,7 +427,24 @@ std::string emitPiece(JNIEnv * env, const llama_vocab * vocab, llama_token token
 
 } // namespace
 
+// Turnip spike: strong definition for ggml-vulkan's weak reference. Must stay
+// outside the anonymous namespace (external linkage) or the weak bind fails.
+extern "C" __attribute__((visibility("default"))) void * ullm_turnip_libvulkan_handle() {
+    return g_turnipHandle;
+}
+
 // ---- JNI entry points -------------------------------------------------------------------
+
+// Turnip spike: called by Kotlin at app start, before any other native Vulkan use,
+// because ggml initialises its Vulkan instance exactly once and the first caller wins.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_universalllm_app_Native_prepareTurnip(JNIEnv * env, jobject /*thiz*/, jstring filesDir) {
+    try {
+        return ensureTurnip(toStd(env, filesDir)) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_universalllm_app_Native_version(JNIEnv * env, jobject /*thiz*/) {
@@ -411,6 +480,7 @@ Java_com_universalllm_app_Native_loadModel(JNIEnv * env, jobject /*thiz*/,
         const Clock::time_point start = Clock::now();
 
         if (!g.backendReady) {
+            ensureTurnipLocked(modelPath);
             llama_backend_init();
             g.backendReady = true;
         }
@@ -931,5 +1001,219 @@ Java_com_universalllm_app_Native_benchFileRead(JNIEnv * env, jobject /*thiz*/,
         return toJava(env, json);
     } catch (...) {
         return toJava(env, errorJson("benchFileRead failed"));
+    }
+}
+
+// ---- Turnip spike probe ---------------------------------------------------------------
+// Loads libvulkan through libadrenotools with a custom driver (customDriverName inside
+// filesDir), enumerates the device, and tries to create a compute pipeline from the SPIR-V
+// at spvPath. This isolates "does the bundled Turnip compile the quantised shader" from any
+// ggml integration. Debug/experiment only; not part of the production contract.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_universalllm_app_Native_probeTurnip(JNIEnv * env, jobject /*thiz*/,
+                                             jstring nativeLibDir, jstring filesDir,
+                                             jstring driverName, jstring spvPath) {
+    try {
+        const std::string libDir = toStd(env, nativeLibDir);
+        const std::string files = toStd(env, filesDir);
+        const std::string drv = toStd(env, driverName);
+        const std::string spv = toStd(env, spvPath);
+        if (libDir.empty() || files.empty() || drv.empty()) {
+            return toJava(env, errorJson("probeTurnip: empty dir/driver argument"));
+        }
+
+        void * handle = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM,
+                                                   nullptr, libDir.c_str(), files.c_str(),
+                                                   drv.c_str(), nullptr, nullptr);
+        if (handle == nullptr) {
+            return toJava(env, errorJson("adrenotools_open_libvulkan returned null (dlerror: " +
+                                         std::string(dlerror() ? dlerror() : "?") + ")"));
+        }
+        if (g_turnipHandle == nullptr) g_turnipHandle = handle;
+        auto sym = [&](const char * name) -> void * { return dlsym(handle, name); };
+        auto pCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(sym("vkCreateInstance"));
+        auto pEnumerateInstanceVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(sym("vkEnumerateInstanceVersion"));
+        auto pEnumeratePhysicalDevices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(sym("vkEnumeratePhysicalDevices"));
+        auto pGetPhysicalDeviceProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(sym("vkGetPhysicalDeviceProperties2"));
+        auto pGetPhysicalDeviceFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(sym("vkGetPhysicalDeviceFeatures2"));
+        auto pEnumerateDeviceExtensionProperties = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(sym("vkEnumerateDeviceExtensionProperties"));
+        auto pGetPhysicalDeviceQueueFamilyProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(sym("vkGetPhysicalDeviceQueueFamilyProperties"));
+        auto pCreateDevice = reinterpret_cast<PFN_vkCreateDevice>(sym("vkCreateDevice"));
+        auto pCreateShaderModule = reinterpret_cast<PFN_vkCreateShaderModule>(sym("vkCreateShaderModule"));
+        auto pCreatePipelineLayout = reinterpret_cast<PFN_vkCreatePipelineLayout>(sym("vkCreatePipelineLayout"));
+        auto pCreateComputePipeline = reinterpret_cast<PFN_vkCreateComputePipelines>(sym("vkCreateComputePipelines"));
+        if (!pCreateInstance || !pEnumeratePhysicalDevices || !pGetPhysicalDeviceProperties2 ||
+            !pCreateDevice || !pCreateShaderModule || !pCreatePipelineLayout || !pCreateComputePipeline) {
+            return toJava(env, errorJson("probeTurnip: missing Vulkan symbols on adrenotools handle"));
+        }
+
+        uint32_t loaderApi = 0;
+        if (pEnumerateInstanceVersion) pEnumerateInstanceVersion(&loaderApi);
+
+        VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        appInfo.pApplicationName = "kompactlm-turnip-probe";
+        appInfo.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo instInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        instInfo.pApplicationInfo = &appInfo;
+        VkInstance instance = VK_NULL_HANDLE;
+        VkResult res = pCreateInstance(&instInfo, nullptr, &instance);
+        if (res != VK_SUCCESS) {
+            return toJava(env, errorJson("vkCreateInstance(1.3) failed: " + std::to_string(res)));
+        }
+
+        uint32_t devCount = 0;
+        pEnumeratePhysicalDevices(instance, &devCount, nullptr);
+        std::vector<VkPhysicalDevice> devices(devCount);
+        if (devCount) pEnumeratePhysicalDevices(instance, &devCount, devices.data());
+        if (devices.empty()) {
+            return toJava(env, errorJson("probeTurnip: no physical devices"));
+        }
+        VkPhysicalDevice dev = devices[0];
+
+        VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        VkPhysicalDeviceDriverProperties driverProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        props2.pNext = &driverProps;
+        pGetPhysicalDeviceProperties2(dev, &props2);
+
+        // Device extensions actually advertised.
+        uint32_t extCount = 0;
+        pEnumerateDeviceExtensionProperties(dev, nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> exts(extCount);
+        if (extCount) pEnumerateDeviceExtensionProperties(dev, nullptr, &extCount, exts.data());
+        auto hasExt = [&](const char * name) {
+            for (const auto & e : exts) if (std::strcmp(e.extensionName, name) == 0) return true;
+            return false;
+        };
+        const char * wanted[] = {VK_KHR_8BIT_STORAGE_EXTENSION_NAME, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME,
+                                 VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_KHR_16BIT_STORAGE_EXTENSION_NAME};
+        std::vector<const char *> enabled;
+        for (const char * w : wanted) if (hasExt(w)) enabled.push_back(w);
+
+        // Feature support for the chained structs.
+        VkPhysicalDevice16BitStorageFeatures f16s{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+        VkPhysicalDeviceShaderFloat16Int8Features ff16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+        VkPhysicalDevice8BitStorageFeatures f8s{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES};
+        VkPhysicalDeviceBufferDeviceAddressFeaturesKHR fbda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 feats2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        if (hasExt(VK_KHR_16BIT_STORAGE_EXTENSION_NAME)) { f16s.pNext = &ff16; feats2.pNext = &f16s; }
+        if (hasExt(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)) { ff16.pNext = &f8s; if (!feats2.pNext) feats2.pNext = &ff16; }
+        if (hasExt(VK_KHR_8BIT_STORAGE_EXTENSION_NAME)) { f8s.pNext = &fbda; if (!feats2.pNext) feats2.pNext = &f8s; }
+        if (hasExt(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) { if (!feats2.pNext) feats2.pNext = &fbda; }
+        if (pGetPhysicalDeviceFeatures2) pGetPhysicalDeviceFeatures2(dev, &feats2);
+
+        VkPhysicalDeviceFeatures wantedFeatures = feats2.features;  // core 1.0 bits as queried
+        VkPhysicalDeviceFeatures2 createFeats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        createFeats.features = wantedFeatures;
+        VkPhysicalDevice16BitStorageFeatures c16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+        c16.storageBuffer16BitAccess = f16s.storageBuffer16BitAccess;
+        VkPhysicalDeviceShaderFloat16Int8Features cf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+        cf.shaderFloat16 = ff16.shaderFloat16;
+        cf.shaderInt8 = ff16.shaderInt8;
+        VkPhysicalDevice8BitStorageFeatures c8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES};
+        c8.storageBuffer8BitAccess = f8s.storageBuffer8BitAccess;
+        VkPhysicalDeviceBufferDeviceAddressFeaturesKHR cb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR};
+        cb.bufferDeviceAddress = fbda.bufferDeviceAddress;
+        createFeats.pNext = &c16;
+        c16.pNext = &cf;
+        cf.pNext = &c8;
+        c8.pNext = &cb;
+
+        uint32_t qfCount = 0;
+        pGetPhysicalDeviceQueueFamilyProperties(dev, &qfCount, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qfCount);
+        if (qfCount) pGetPhysicalDeviceQueueFamilyProperties(dev, &qfCount, qfs.data());
+        uint32_t queueFamily = 0;
+        for (uint32_t i = 0; i < qfCount; i++) {
+            if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { queueFamily = i; break; }
+        }
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        qInfo.queueFamilyIndex = queueFamily;
+        qInfo.queueCount = 1;
+        qInfo.pQueuePriorities = &prio;
+        VkDeviceCreateInfo devInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        devInfo.queueCreateInfoCount = 1;
+        devInfo.pQueueCreateInfos = &qInfo;
+        devInfo.enabledExtensionCount = static_cast<uint32_t>(enabled.size());
+        devInfo.ppEnabledExtensionNames = enabled.empty() ? nullptr : enabled.data();
+        devInfo.pNext = &createFeats;
+        VkDevice device = VK_NULL_HANDLE;
+        res = pCreateDevice(dev, &devInfo, nullptr, &device);
+        std::string createDeviceStr = std::to_string(res);
+
+        std::string spvRead = "skipped";
+        std::string pipelineStr = "skipped (no device)";
+        if (res == VK_SUCCESS && !spv.empty()) {
+            std::ifstream in(spv, std::ios::binary | std::ios::ate);
+            if (!in) {
+                spvRead = "cannot open";
+            } else {
+                spvRead = "open";
+                const std::streamoff size = in.tellg();
+                in.seekg(0);
+                std::vector<uint32_t> words(static_cast<size_t>(size) / 4);
+                in.read(reinterpret_cast<char *>(words.data()), static_cast<std::streamsize>(words.size() * 4));
+                auto pDestroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(sym("vkDestroyDevice"));
+                auto pDestroyShaderModule = reinterpret_cast<PFN_vkDestroyShaderModule>(sym("vkDestroyShaderModule"));
+                auto pDestroyPipelineLayout = reinterpret_cast<PFN_vkDestroyPipelineLayout>(sym("vkDestroyPipelineLayout"));
+                auto pDestroyPipeline = reinterpret_cast<PFN_vkDestroyPipeline>(sym("vkDestroyPipeline"));
+                auto pGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(sym("vkGetDeviceProcAddr"));
+                if (pGetDeviceProcAddr) {
+                    pCreateShaderModule = reinterpret_cast<PFN_vkCreateShaderModule>(pGetDeviceProcAddr(device, "vkCreateShaderModule"));
+                    pCreatePipelineLayout = reinterpret_cast<PFN_vkCreatePipelineLayout>(pGetDeviceProcAddr(device, "vkCreatePipelineLayout"));
+                    pCreateComputePipeline = reinterpret_cast<PFN_vkCreateComputePipelines>(pGetDeviceProcAddr(device, "vkCreateComputePipelines"));
+                    pDestroyShaderModule = reinterpret_cast<PFN_vkDestroyShaderModule>(pGetDeviceProcAddr(device, "vkDestroyShaderModule"));
+                    pDestroyPipelineLayout = reinterpret_cast<PFN_vkDestroyPipelineLayout>(pGetDeviceProcAddr(device, "vkDestroyPipelineLayout"));
+                    pDestroyPipeline = reinterpret_cast<PFN_vkDestroyPipeline>(pGetDeviceProcAddr(device, "vkDestroyPipeline"));
+                    pDestroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(pGetDeviceProcAddr(device, "vkDestroyDevice"));
+                }
+                VkShaderModuleCreateInfo smInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                smInfo.codeSize = words.size() * 4;
+                smInfo.pCode = words.data();
+                VkShaderModule module = VK_NULL_HANDLE;
+                (void)pCreateShaderModule(device, &smInfo, nullptr, &module);
+                VkPipelineLayoutCreateInfo plInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                VkPipelineLayout layout = VK_NULL_HANDLE;
+                (void)pCreatePipelineLayout(device, &plInfo, nullptr, &layout);
+                VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                stage.module = module;
+                stage.pName = "main";
+                VkComputePipelineCreateInfo cpInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                cpInfo.stage = stage;
+                cpInfo.layout = layout;
+                VkPipeline pipeline = VK_NULL_HANDLE;
+                VkResult pres = pCreateComputePipeline(device, VK_NULL_HANDLE, 1, &cpInfo, nullptr, &pipeline);
+                pipelineStr = std::to_string(pres) + (pres == VK_SUCCESS ? " (OK)" : " (FAILED)");
+                if (pipeline && pDestroyPipeline) pDestroyPipeline(device, pipeline, nullptr);
+                if (layout && pDestroyPipelineLayout) pDestroyPipelineLayout(device, layout, nullptr);
+                if (module && pDestroyShaderModule) pDestroyShaderModule(device, module, nullptr);
+                if (pDestroyDevice) pDestroyDevice(device, nullptr);
+            }
+        }
+
+        const VkPhysicalDeviceProperties & props = props2.properties;
+        std::string json = "{\"v\":1,\"ok\":true";
+        json += ",\"loaderApi\":" + std::to_string(loaderApi);
+        json += ",\"device\":\"" + ullm::jsonEscape(props.deviceName) + "\"";
+        json += ",\"apiVersion\":" + std::to_string(props.apiVersion);
+        json += ",\"driverName\":\"" + ullm::jsonEscape(driverProps.driverName ? driverProps.driverName : "") + "\"";
+        json += ",\"driverInfo\":\"" + ullm::jsonEscape(driverProps.driverInfo ? driverProps.driverInfo : "") + "\"";
+        json += ",\"driverVersion\":" + std::to_string(props.driverVersion);
+        json += ",\"conformanceVersion\":\"" + std::to_string(driverProps.conformanceVersion.major) + "." +
+                std::to_string(driverProps.conformanceVersion.minor) + "." +
+                std::to_string(driverProps.conformanceVersion.patch) + "\"";
+        json += ",\"extensions\":" + std::to_string(extCount);
+        json += ",\"feat16\":" + std::to_string(f16s.storageBuffer16BitAccess);
+        json += ",\"featFloat16\":" + std::to_string(ff16.shaderFloat16);
+        json += ",\"featInt8\":" + std::to_string(ff16.shaderInt8);
+        json += ",\"feat8bit\":" + std::to_string(f8s.storageBuffer8BitAccess);
+        json += ",\"featBda\":" + std::to_string(fbda.bufferDeviceAddress);
+        json += ",\"createDevice\":" + createDeviceStr;
+        json += ",\"spv\":\"" + spvRead + "\"";
+        json += ",\"pipeline\":\"" + pipelineStr + "\"}";
+        return toJava(env, json);
+    } catch (...) {
+        return toJava(env, errorJson("probeTurnip failed"));
     }
 }

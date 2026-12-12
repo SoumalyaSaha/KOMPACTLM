@@ -65,6 +65,25 @@ object Native {
      * array pair does not fit the app's ART heap. Returns {"v":1,"ok":true,"mbps":…}.
      */
     external fun benchRamBandwidth(bytes: Int, rounds: Int): String
+
+    /**
+     * Turnip spike: opens libvulkan through libadrenotools when a bundled driver exists at
+     * [filesDir]/libvulkan_freedreno.so. Must be called before any other native Vulkan use
+     * (ggml initialises its Vulkan instance once). Returns true when a custom driver is in use.
+     */
+    external fun prepareTurnip(filesDir: String): Boolean
+
+    /**
+     * Turnip spike probe (experiment branch): loads libvulkan via libadrenotools with the
+     * custom driver [driverName] inside [filesDir], enumerates the device and tries to
+     * create a compute pipeline from the SPIR-V at [spvPath]. Returns JSON evidence.
+     */
+    external fun probeTurnip(
+        nativeLibDir: String,
+        filesDir: String,
+        driverName: String,
+        spvPath: String,
+    ): String
 }
 
 /**
