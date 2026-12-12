@@ -173,6 +173,7 @@ class DeterministicContextCompressor(
         val termIds: IntArray,
         val termCounts: IntArray,
         val shingles: LongArray,
+        val anchors: Set<String>,
         val sourceTurnIds: List<Long>,
         var supersededBy: Long = 0L,
         val score: Double = 0.0,
@@ -464,6 +465,7 @@ class DeterministicContextCompressor(
             termIds = IntArray(unique.size) { unique[it] },
             termCounts = IntArray(unique.size) { counts[unique[it]] ?: 0 },
             shingles = shingles(terms),
+            anchors = anchors(text),
             sourceTurnIds = listOf(turn.id),
         )
     }
@@ -590,30 +592,35 @@ class DeterministicContextCompressor(
     private fun entityCount(text: String): Int =
         ENTITY.findAll(text).map { it.value }.toHashSet().size
 
-    /** Returns the number of superseded units; mutates [pool] in place. */
+    /**
+     * Returns the number of superseded units; mutates [pool] in place.
+     *
+     * Anchors are precomputed per candidate and inverted-indexed, so a correction only
+     * compares against units that share an anchor - not O(n^2) over the whole pool.
+     */
     private fun applySupersession(pool: MutableList<Candidate>): Int {
+        val anchorIndex = HashMap<String, ArrayList<Int>>()
+        for (i in pool.indices) for (a in pool[i].anchors) anchorIndex.getOrPut(a) { ArrayList() }.add(i)
+
         var count = 0
         val order = pool.indices.sortedBy { pool[it].turnId }
-        for (jPos in order.indices) {
-            val j = order[jPos]
+        for (j in order) {
             val later = pool[j]
             // 4.6: an edge requires an explicit correction cue on the later unit. A plain
             // later decision ("use X") does not supersede an unrelated earlier constraint.
             if (!CORRECTION.containsMatchIn(later.text)) continue
-            for (iPos in 0 until jPos) {
-                val i = order[iPos]
+            val shared = HashSet<Int>()
+            for (a in later.anchors) anchorIndex[a]?.let { shared.addAll(it) }
+            for (i in shared.sortedBy { pool[it].turnId }) {
                 val earlier = pool[i]
-                if (earlier.supersededBy != 0L || earlier.turnId == later.turnId) continue
-                // Anchors are entities, identifiers and numbers - not common words. Two
-                // constraints that merely share "use" are not about the same subject.
-                val sharedRare = anchors(earlier.text).intersect(anchors(later.text)).isNotEmpty()
+                if (i == j || earlier.supersededBy != 0L || earlier.turnId >= later.turnId) continue
                 val sameKey = numericKey(earlier.text) != null && numericKey(earlier.text) == numericKey(later.text)
                 val polarityDiff = earlier.cueSets.contains(CueSet.NEGATION) !=
                     later.cueSets.contains(CueSet.NEGATION)
                 val numericDiff = NUMERIC.find(earlier.text)?.value != NUMERIC.find(later.text)?.value
-                // A shared rare term alone is not enough: the later unit must also differ in
+                // Sharing an anchor alone is not enough: the later unit must also differ in
                 // polarity, or give a different value for the same named quantity.
-                if ((sharedRare || sameKey) && (polarityDiff || (numericDiff && sameKey))) {
+                if (polarityDiff || (numericDiff && sameKey)) {
                     pool[i] = earlier.copy(supersededBy = later.id)
                     count++
                     break

@@ -1642,3 +1642,15 @@ artifact. The hot spot is supersession: `applySupersession` is O(n^2) over the c
 before any UI wiring: precompute anchors once per candidate and invert-index them, then
 re-measure; then the scoring stage if needed. The 34-turn planted corpus is also being
 extended to an adversarial one.
+
+### 14.2 Supersession optimization and re-measure (2026-12-12)
+
+Anchors are now computed once per candidate and inverted-indexed, so a correction only
+compares against units sharing an anchor (removes the O(n^2) pair scan). 192/192 tests green.
+
+Re-measured on RMX3990 (same 600-turn harness): `p50=96 ms p95=146 ms`
+(all=[82,83,86,86,87,92,93,96,100,107,109,112,118,132,146]) vs `p50=94 p95=151` before.
+**The optimization did not move the number** -> supersession was not the hot spot; the earlier
+diagnosis was wrong. The remaining cost scales with the capped candidate pool (~2,000 units at
+this conversation length) and needs a real profile before touching the 5 ms gate. Per the
+project rule, the gate is revisited with data only after that profile, not moved in advance.
