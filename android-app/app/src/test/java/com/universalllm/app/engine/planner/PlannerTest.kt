@@ -244,28 +244,80 @@ class PlannerTest {
     }
 
     /**
-     * The 7B class on the spec's reference phone (MemAvailable ~4.3 GB): 4.45 GB file, 106 % of
-     * available, so §6.4 makes it an explicit experiment rather than a supported tier.
+     * The 7B class on the spec's reference phone (MemAvailable ~4.3 GB): too big to be
+     * resident, but the streamed working set fits, so it is the (slow) streamed tier.
      */
     @Test
-    fun sevenBOnTheReferencePhoneIsAnExperiment() {
+    fun sevenBOnTheReferencePhoneIsTheStreamedTier() {
         val plan = Planner.plan(sevenB(), FakeDevice(memAvailableBytes = 4300L * mib))
-        assertEquals(FitBadge.LoadsButStreams, plan.badge)
-        assertTrue(plan.isExperiment)
+        assertEquals(FitBadge.HeavyOffload, plan.badge)
+        assertTrue(plan.streamedFit)
+        assertTrue(plan.requiresConfirmation)
+        assertTrue(plan.speedClass.isNotEmpty())
         assertTrue(plan.streamedBytesPerToken > 0.0)
         assertTrue(plan.explanation.contains("60%"))
     }
 
     /**
-     * The same 7B on *this* phone (~2.6 GB available) cannot even meet its minimum working set
-     * at the Balanced 60 % budget, so the honest answer is "too large" — not an experiment.
+     * A 7B on a phone with only 1.2 GB available: even the streamed working set (hot + KV +
+     * overhead + the watchdog floor) does not fit, so it is honestly refused.
      */
     @Test
-    fun sevenBOnThisPhoneIsTooLarge() {
-        val plan = Planner.plan(sevenB(), FakeDevice(memAvailableBytes = 2600L * mib))
+    fun sevenBRefusesWhenEvenTheStreamedWorkingSetDoesNotFit() {
+        val plan = Planner.plan(sevenB(), FakeDevice(memAvailableBytes = 1200L * mib))
         assertEquals(FitBadge.TooLarge, plan.badge)
         assertFalse(plan.canLoad)
+        assertFalse(plan.streamedFit)
         assertTrue(plan.minWorkingBytes > plan.budgetBytes)
+    }
+
+    /**
+     * Inkling 2 Mini IQ2_XXS with the measured header numbers (hot 1,222,940,928 B, expert
+     * pool 7,251,316,736 B) on this phone (~2.2 GB available): the streamed tier must pass at
+     * the Balanced guardrail - Off is not required.
+     */
+    @Test
+    fun inklingLoadsAsTheStreamedTierWithoutRelaxingTheGuardrail() {
+        val base = Fixtures.qwen05b(
+            layers = 48, embd = 512, ffn = 1024, heads = 8, headsKv = List(48) { 2 }, vocab = 32000,
+        )
+        // Sized so the whole hot set lands at the measured 1.22 GB.
+        val hot = com.universalllm.app.engine.gguf.GgufTensor(
+            "token_embd.weight", listOf(512L, 262144L), 23, 0L, 1_190_000_000L,
+        )
+        val exps = com.universalllm.app.engine.gguf.GgufTensor(
+            "blk.0.ffn_gate_exps.weight", listOf(1024L, 128L), 12, 0L, 7_251_316_736L,
+        )
+        val tensors = base.tensors.filter { it.name != "token_embd.weight" } + listOf(hot, exps)
+        val total = tensors.sumOf { it.size }
+        val info = base.copy(
+            tensors = tensors,
+            fileSize = total,
+            totalModelBytes = total,
+            tensorCount = tensors.size,
+            expertCount = 128,
+            expertUsedCount = 8,
+        )
+        val plan = Planner.plan(info, FakeDevice(memAvailableBytes = 2200L * mib), ubatch = 256)
+        val w = Planner.weights(info)
+        assertTrue(
+            "streamedFit=${plan.streamedFit} margin=${plan.streamedMarginBytes} " +
+                "hot=${plan.hotBytes} kv=${plan.kvBytes} overhead=${plan.overheadBytes} " +
+                "compute=${plan.computeBufferBytes} fixed=${w.fixedBytes} stream=${w.streamBytes} " +
+                "experts=${w.expertBytes} lookup=${w.lookupBytes}",
+            plan.streamedFit,
+        )
+        assertEquals(FitBadge.HeavyOffload, plan.badge)
+        assertTrue(plan.canLoad)
+        assertTrue(plan.requiresConfirmation)
+        assertTrue(plan.speedClass.isNotEmpty())
+        assertEquals(GuardrailPreset.Balanced, plan.guardrail) // Off is not required
+
+        // Same model with too little RAM: the hot set alone no longer fits -> refused.
+        val tight = Planner.plan(info, FakeDevice(memAvailableBytes = 1400L * mib), ubatch = 256)
+        assertEquals(FitBadge.TooLarge, tight.badge)
+        assertFalse(tight.canLoad)
+        assertFalse(tight.streamedFit)
     }
 
     @Test
@@ -274,7 +326,9 @@ class PlannerTest {
         val info = Fixtures.qwen05b(layers = 28, embd = 2048, ffn = 8192, heads = 16, headsKv = List(28) { 4 }, vocab = 32000)
         val plan = Planner.plan(info, FakeDevice(memAvailableBytes = 1536L * mib), Guardrail(GuardrailPreset.Off))
         assertTrue("resident=${plan.residentFraction}", plan.residentFraction > Planner.RESIDENT_CAP_FRACTION)
-        assertEquals(FitBadge.LoadsButStreams, plan.badge)
+        // The streamed tier replaces the old "experiment" badge: the 60% cliff still forces
+        // streaming, but it is now a supported (confirmed) tier, not a dead end.
+        assertEquals(FitBadge.HeavyOffload, plan.badge)
     }
 
     @Test

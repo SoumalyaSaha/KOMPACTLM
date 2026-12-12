@@ -1781,3 +1781,22 @@ Effort now demonstrably reaches the template (prompt token counts differ, DEFAUL
 LOW/HIGH answer directly). LOW and HIGH are not yet distinguishable at this cap - the template's
 effort float differs, but 48 tokens is too short to show it; a longer cap is needed to grade
 the levels. 200/200 host tests green.
+
+### 17. Streamed tier in the planner (2026-12-13)
+
+The resident budget no longer decides a streamed model's fate. A separate streamed
+evaluation uses the pinned working set (`fixed` Hot tensors + KV at min ctx + overhead)
+against MemAvailable minus the 320 MiB watchdog floor (`STREAMED_FLOOR_BYTES`). TooLarge
+only when streamed fit also fails (or arch/storage); the 2 tok/s-class speed estimate no
+longer refuses a streamed model. Badge is HeavyOffload with `speedClass` and
+`requiresConfirmation`; AutoFit may hold at the minimum context when the streamed tier fits.
+
+- Plan JSON adds `streamedFit`, `streamedMarginBytes`, `speedClass`, `requiresConfirmation`.
+- Tests: Inkling numbers (hot 1.22 GB measured, pool 7,251,316,736 B, 2.2 GB available) pass
+  at the Balanced guardrail (Off not required); the same model at 1.4 GB refuses; a 7B at
+  1.2 GB refuses. 206/206 host tests.
+- Device (UI only, no bypass): Inkling loaded from Library at Balanced - "Loaded", 2,048 ctx,
+  4 threads, batch 256, **load 11,665 ms** - with the streamed-tier explanation shown. The
+  Chat send in that run did not register input (composer stayed empty), so no UI decode
+  figure was produced; Inkling's measured 1.228 tok/s comes from the earlier harness run.
+  No confirmation dialog is rendered by the UI yet (`requiresConfirmation` is only in the plan JSON).

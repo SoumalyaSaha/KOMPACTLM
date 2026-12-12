@@ -78,6 +78,15 @@ data class Plan(
     val canLoad: Boolean,
     val explanation: String,
     val warnings: List<String>,
+
+    /** Streamed tier: working set fits MemAvailable with the watchdog floor as margin. */
+    val streamedFit: Boolean = false,
+    /** MemAvailable minus the streamed working set (before the floor). */
+    val streamedMarginBytes: Long = 0,
+    /** e.g. "slow (1-2 tok/s)"; empty when the model is resident. */
+    val speedClass: String = "",
+    /** The UI must ask before loading a streamed model. */
+    val requiresConfirmation: Boolean = false,
 ) {
     val fitsFully: Boolean get() = badge == FitBadge.FullRamFit
     val isExperiment: Boolean get() = badge == FitBadge.LoadsButStreams
@@ -126,6 +135,10 @@ data class Plan(
         "flashMBps" to flashMBps,
         "ramMBps" to ramMBps,
         "residentFraction" to residentFraction,
+        "streamedFit" to streamedFit,
+        "streamedMarginBytes" to streamedMarginBytes,
+        "speedClass" to speedClass,
+        "requiresConfirmation" to requiresConfirmation,
     )
 }
 
@@ -160,6 +173,9 @@ object Planner {
      * not a supported tier (§6.4, measured on the test phone).
      */
     const val RESIDENT_CAP_FRACTION = 0.60
+
+    /** Margin the streamed tier must leave free: the InferenceService watchdog floor. */
+    const val STREAMED_FLOOR_BYTES = 320L * 1024 * 1024
 
     /** §6.4 floor. A floor, not a usability gate — see the resident-fraction rule. */
     const val MIN_TOK_PER_SEC = 0.2
@@ -359,13 +375,25 @@ object Planner {
         // hot already contains the two largest stream blocks, so this is not double counting.
         val minWorking = hot + kvAtMin + overhead
 
+        // ---- streamed tier (separate from resident fit) ----------------------------------
+        // While streaming, only the pinned weights + KV + overhead must be resident; the
+        // rest pages from flash. Judged against MemAvailable minus the watchdog floor, NOT
+        // the guardrail budget (the guardrail governs resident models). Evaluated before
+        // AutoFit because a streamed model may run at the minimum context even when the
+        // resident budget has no room left.
+        val streamedWorking = w.fixedBytes + kvAtMin + overhead
+        val streamedFit = streamedWorking + STREAMED_FLOOR_BYTES <= device.memAvailableBytes
+        val streamedMargin = device.memAvailableBytes - streamedWorking
+
         // ---- AutoFit (§6.4), rounded down to a multiple of 256 and clamped --------------------
         val autoFit = if (kvPerToken == null || kvPerToken <= 0.0) {
             effectiveMinCtx
         } else {
             val room = budget - hot - overhead
             val computed = if (room <= 0L) 0 else (room / kvPerToken).toInt()
-            clampCtx(computed, effectiveMinCtx, ctxCeiling)
+            val clamped = clampCtx(computed, effectiveMinCtx, ctxCeiling)
+            // Streamed tier: the minimum context is viable even if the resident budget is full.
+            if (streamedFit && clamped < effectiveMinCtx) effectiveMinCtx else clamped
         }
 
         val ctxForBudget = if (autoFit >= effectiveMinCtx) autoFit else effectiveMinCtx
@@ -414,14 +442,18 @@ object Planner {
                 text
             }
 
-            minWorking > budget -> {
-                val text = "Even the minimum working set of ${gib(minWorking)} exceeds the " +
-                    "${gib(budget)} budget."
+            minWorking > budget && !streamedFit -> {
+                val text = "Even the streamed working set (pinned ${gib(w.fixedBytes)} + KV ${gib(kvAtMin)} + " +
+                    "overhead ${gib(overhead)} + ${gib(STREAMED_FLOOR_BYTES)} floor) exceeds the " +
+                    "${gib(device.memAvailableBytes)} available RAM."
                 warnings += text
                 text
             }
 
-            estTokPerSec < MIN_TOK_PER_SEC -> {
+            // The streamed tier does not gate on the speed estimate: "TooLarge only when
+            // streamed fit also fails" (the estimate is also pessimistic for a model whose
+            // pages are largely in page cache - Inkling measured 1.228 tok/s).
+            estTokPerSec < MIN_TOK_PER_SEC && !streamedFit -> {
                 val text = "Estimated ${rate(estTokPerSec)} tok/s is below the usable floor."
                 warnings += text
                 text
@@ -432,14 +464,27 @@ object Planner {
 
         val badge = when {
             tooLargeReason != null -> FitBadge.TooLarge
-            // The resident-fraction cliff (§6.4) outranks "it mechanically fits": a file above
-            // ~60 % of MemAvailable is an explicit experiment even when the Off guardrail would
-            // let it be resident, because one background app is enough to get it killed.
-            residentOfAvailable > RESIDENT_CAP_FRACTION -> FitBadge.LoadsButStreams
-            // Genuinely resident in RAM: weights, KV and overhead all inside the budget.
-            fileBytes + kvAtMin + overhead <= budget -> FitBadge.FullRamFit
-            estTokPerSec >= PARTIAL_TOK_PER_SEC -> FitBadge.PartialOffload
+            // Genuinely resident in RAM: weights, KV and overhead all inside the budget, and
+            // the file is under the §6.4 resident-fraction cliff.
+            residentOfAvailable <= RESIDENT_CAP_FRACTION &&
+                fileBytes + kvAtMin + overhead <= budget -> FitBadge.FullRamFit
+            residentOfAvailable <= RESIDENT_CAP_FRACTION &&
+                estTokPerSec >= PARTIAL_TOK_PER_SEC -> FitBadge.PartialOffload
+            // Streamed tier: the working set fits MemAvailable with the floor margin, the
+            // rest pages from flash. Requires confirmation; speed class below.
             else -> FitBadge.HeavyOffload
+        }
+
+        val isStreamedTier = badge == FitBadge.HeavyOffload
+        val speedClass = when {
+            !isStreamedTier -> ""
+            estTokPerSec >= PARTIAL_TOK_PER_SEC -> "usable (>= 2 tok/s)"
+            estTokPerSec >= 1.0 -> "slow (1-2 tok/s)"
+            estTokPerSec >= MIN_TOK_PER_SEC -> "very slow (< 1 tok/s)"
+            else -> "below the usable floor"
+        }
+        if (isStreamedTier) {
+            warnings += "Streamed from storage: keep prompts short (prefill touches the whole expert pool)."
         }
 
         if (kvPerToken == null) {
@@ -527,6 +572,10 @@ object Planner {
             ramMBps = device.ramMBps,
             residentFraction = residentOfAvailable,
             canLoad = canLoad,
+            streamedFit = streamedFit,
+            streamedMarginBytes = streamedMargin,
+            speedClass = speedClass,
+            requiresConfirmation = isStreamedTier,
             explanation = explain(
                 badge, modelClass, fileBytes, budget, hot, kvBytes, overhead,
                 autoFit, effectiveMinCtx, ctxCeiling, estTokPerSec, residentOfAvailable, device,
@@ -632,7 +681,9 @@ object Planner {
             FitBadge.PartialOffload ->
                 "the hot set fits; layers stream from flash at ~${rate(estTokPerSec)} tok/s"
             FitBadge.HeavyOffload ->
-                "storage offload dominates: ~${rate(estTokPerSec)} tok/s, under the 2 tok/s comfort line"
+                "streamed tier: the working set fits RAM with the ${gib(STREAMED_FLOOR_BYTES)} " +
+                    "floor, the rest pages from flash at ~${rate(estTokPerSec)} tok/s; keep " +
+                    "prompts short (prefill touches the whole expert pool)"
             FitBadge.LoadsButStreams ->
                 "the file is ${(residentFraction * 100).toInt()}% of available RAM, above the " +
                     "${(RESIDENT_CAP_FRACTION * 100).toInt()}% supported cap, so it streams from " +
