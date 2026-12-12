@@ -21,6 +21,12 @@ import com.universalllm.app.engine.RealEngine
 import com.universalllm.app.engine.download.ModelDownloader
 import com.universalllm.app.engine.gguf.Classifier
 import com.universalllm.app.engine.gguf.GgufInspector
+import com.universalllm.app.engine.compression.ChatTurn
+import com.universalllm.app.engine.compression.CompressionRequest
+import com.universalllm.app.engine.compression.CompressionResult
+import com.universalllm.app.engine.compression.DeterministicContextCompressor
+import com.universalllm.app.engine.compression.HeuristicTokenCounter
+import com.universalllm.app.engine.compression.Role
 import com.universalllm.app.engine.hf.HfClient
 import com.universalllm.app.engine.hf.RemoteModels
 import com.universalllm.app.engine.planner.KvType
@@ -132,6 +138,50 @@ class SmokeTestReceiver : BroadcastReceiver() {
                 } catch (t: Throwable) { Log.e(TAG, "TELEMETRY failed: ${t.message}") }
                 finally { engine.close() }
             }, "ullm-telemetry").start()
+            return
+        }
+        if (action == ACTION_SMOKE_COMPRESS_LATENCY) {
+            Thread({
+                try {
+                    val turns = ArrayList<ChatTurn>()
+                    val words = ("the planner keeps context within the budget and records provenance "
+                        + "for each retained item while the streamer pages experts").split(" ")
+                    for (i in 1..600) {
+                        val text = (1..30).joinToString(" ") { words[(i + it) % words.size] } +
+                            " turn $i must keep detail $i and never exceed 600 tokens"
+                        turns.add(
+                            ChatTurn(
+                                i.toLong(),
+                                if (i % 2 == 0) Role.ASSISTANT else Role.USER,
+                                text, i * 1000L,
+                                HeuristicTokenCounter.estimate(text),
+                            ),
+                        )
+                    }
+                    val times = ArrayList<Long>()
+                    var projected = 0
+                    runBlocking {
+                        repeat(15) {
+                            val c = DeterministicContextCompressor()
+                            for (t in turns) c.indexTurn(t)
+                            val started = System.nanoTime()
+                            val r = c.maybeCompress(
+                                CompressionRequest(
+                                    "bench", 1, "You are a helpful assistant.", null, turns,
+                                    turns.last(), 32768, 256,
+                                ),
+                            )
+                            times.add((System.nanoTime() - started) / 1_000_000)
+                            if (r is CompressionResult.Compressed) projected = r.block.renderedTokens
+                        }
+                    }
+                    times.sort()
+                    Log.i(TAG, "COMPRESS p50=${times[times.size / 2]} ms p95=${times[(times.size * 95) / 100]} ms " +
+                        "max=${times.last()} ms all=$times blockTokens=$projected turns=${turns.size}")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "COMPRESS failed: ${t.javaClass.simpleName}: ${t.message}", t)
+                }
+            }, "ullm-compress").start()
             return
         }
         if (action == ACTION_SMOKE_INSPECT) {
@@ -870,6 +920,7 @@ class SmokeTestReceiver : BroadcastReceiver() {
         const val ACTION_SMOKE_ENGINE = "com.universalllm.app.SMOKE_ENGINE"
         const val ACTION_SMOKE_EJECT = "com.universalllm.app.SMOKE_EJECT"
 const val ACTION_SMOKE_INSPECT = "com.universalllm.app.SMOKE_INSPECT"
+const val ACTION_SMOKE_COMPRESS_LATENCY = "com.universalllm.app.SMOKE_COMPRESS_LATENCY"
 
 /** GGML type ids -> names for the debug inspect dump (only the ones common in GGUFs). */
 private val GgmlTypeNames = mapOf(

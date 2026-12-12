@@ -1627,3 +1627,18 @@ splits a user/assistant pair is not enforced; superseded items are counted but o
 items are persisted in the block; cue matching uses compiled word-boundary regexes instead
 of an Aho-Corasick automaton (same result, simpler); section redistribution is a two-pass
 approximation of 6.2 rather than the exact demand-proportional allocator.
+
+### 14.1 Device latency gate (measured 2026-12-12)
+
+`SMOKE_COMPRESS_LATENCY` on RMX3990: 600 turns, 15 runs, warm process, block 391 tokens.
+
+```text
+COMPRESS p50=94 ms p95=151 ms max=151 ms all=[81,86,88,88,88,89,89,94,96,97,97,98,101,117,151]
+```
+
+**Gate (p95 < 5 ms) FAILS by ~30x.** Host JVM was 83 ms, so this is not an emulator/JIT
+artifact. The hot spot is supersession: `applySupersession` is O(n^2) over the capped pool
+(282 candidates) and recomputes `anchors()` - two regex scans - for every pair. Next step
+before any UI wiring: precompute anchors once per candidate and invert-index them, then
+re-measure; then the scoring stage if needed. The 34-turn planted corpus is also being
+extended to an adversarial one.
