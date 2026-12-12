@@ -60,7 +60,7 @@ class ContextCompressor(
 
         // Deterministic final backstop. Native trimToFit would otherwise drop content or
         // reject; hard-truncate only after hierarchical compression could not make it fit.
-        return hardCompressCurrent(system, current, reserve)
+        return hardCompressCurrent(system, current, reserve).ifEmpty { listOf(current) }
     }
 
     private suspend fun compressSystemOnly(
@@ -157,9 +157,12 @@ class ContextCompressor(
         reserve: Int,
     ): List<NativeEngine.Message> {
         val emptyCandidate = system + current.copy(content = "")
-        if (!fits(emptyCandidate, reserve)) return hardCompressSystem(system, reserve).let {
+        if (!fits(emptyCandidate, reserve)) {
+            // The system part alone is over budget. Keep the (best-effort) system message and
+            // the current turn: returning an empty list would hand the engine nothing to run.
+            val base = hardCompressSystem(system, reserve)
             val msg = current.copy(content = truncateMiddle(current.content, 1))
-            if (fits(it + msg, reserve)) it + msg else listOf(msg).filter { _ -> fits(listOf(msg), reserve) }
+            return if (fits(base + msg, reserve)) base + msg else listOf(msg)
         }
         var lo = 0
         var hi = current.content.length
@@ -187,7 +190,9 @@ class ContextCompressor(
             if (fits(candidate, reserve)) { best = mid; lo = mid + 1 } else { hi = mid - 1 }
         }
         val result = listOf(NativeEngine.Message("system", truncateMiddle(content, best)))
-        return if (fits(result, reserve)) result else emptyList()
+        // Never empty: if even the shortest system message does not fit, the native
+        // trim-to-fit is the backstop, not a silent empty prompt.
+        return if (fits(result, reserve)) result else listOf(NativeEngine.Message("system", ""))
     }
 
     private fun truncateMiddle(text: String, maxChars: Int): String {

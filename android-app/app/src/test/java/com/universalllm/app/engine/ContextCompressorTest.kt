@@ -13,6 +13,24 @@ class ContextCompressorTest {
 
     private val summarySystem = "Summary of earlier conversation"
 
+    /**
+     * Regression: with a 2,048-token context and a large template/system prompt, the hard
+     * backstop used to return an EMPTY list, which made native generate() throw
+     * "messages must not be empty" (seen on Inkling through the UI). It must always hand the
+     * engine at least one message.
+     */
+    @Test
+    fun `hard backstop never returns an empty prompt`() = runTest {
+        val hugeSystem = NativeEngine.Message("system", "rules ".repeat(400))
+        val current = NativeEngine.Message("user", "Reply OK")
+        // Counting is deliberately pessimistic: nothing ever "fits".
+        val compressor = ContextCompressor(64, { 100_000 }) { _, _ -> "" }
+        val result = compressor.compress(listOf(hugeSystem, current), 8)
+        assertTrue("compressor returned no messages", result.isNotEmpty())
+        assertTrue(result.any { it.role == "user" })
+    }
+
+
     @Test
     fun `short context is returned verbatim without summarizer`() = runTest {
         val messages = listOf(NativeEngine.Message("system", "Be brief"), NativeEngine.Message("user", "Hello"))
