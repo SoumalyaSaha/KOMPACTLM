@@ -69,6 +69,8 @@ object NativeEngine {
         val tokPerSec: Double,
         val kvReused: Int,
         val turnsDropped: Int,
+        /** Native stopped because `maxTokens` was reached, not on an end-of-generation token. */
+        val hitOutputLimit: Boolean = false,
         /** Sustained throughput over consecutive ~5 s windows, in order. */
         val windowTokPerSec: List<Double> = emptyList(),
     )
@@ -157,6 +159,7 @@ object NativeEngine {
             tokPerSec = reply.double("tokPerSec"),
             kvReused = reply.int("kvReused"),
             turnsDropped = reply.int("turnsDropped"),
+            hitOutputLimit = reply.bool("hitOutputLimit", false),
             windowTokPerSec = reply.arr("windowTokPerSec").mapNotNull { it.doubleOrNull() },
         )
     }

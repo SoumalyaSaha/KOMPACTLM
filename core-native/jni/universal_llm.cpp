@@ -640,10 +640,11 @@ Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
         int lastSampleTokens = 0;
         std::vector<double> windowRates;
         bool emitFailed = false;
+        bool hitLimit = false;
 
         for (;;) {
             if (cancelled(env)) { wasCancelled = true; break; }
-            if (generated >= cfg.maxTokens) break;
+            if (generated >= cfg.maxTokens) { hitLimit = true; break; }
 
             const llama_token token = llama_sampler_sample(sampler, g.ctx, -1);
             if (token == LLAMA_TOKEN_NULL) break;
@@ -691,6 +692,7 @@ Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
         std::string json = "{\"v\":1,\"ok\":true";
         json += ",\"cancelled\":" + jsonBool(wasCancelled);
         json += ",\"sinkError\":" + jsonBool(emitFailed);
+        json += ",\"hitOutputLimit\":" + jsonBool(hitLimit && !wasCancelled);
         json += ",\"promptTokens\":" + std::to_string(promptTokens.size());
         json += ",\"generatedTokens\":" + std::to_string(generated);
         json += ",\"prefillMs\":" + ullm::jsonNumber(prefillMs);

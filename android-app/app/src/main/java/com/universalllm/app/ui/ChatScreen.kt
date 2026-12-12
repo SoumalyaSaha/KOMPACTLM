@@ -188,6 +188,18 @@ fun ChatScreen(factory: AppViewModelFactory, onNavigateToLibrary: () -> Unit) {
           valueRange = 1f..200f,
           steps = 198
         )
+        val maxTokens = sampler.maxTokens
+        Text("Max output tokens: $maxTokens")
+        Slider(
+          value = maxTokens.toFloat().coerceIn(128f, 16_384f),
+          onValueChange = { vm.maxTokensOverride.value = ((it.toInt() / 128) * 128) },
+          valueRange = 128f..16_384f
+        )
+        Text(
+          "Thinking models and long answers need more. The request is capped by the loaded context window.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
         OutlinedTextField(
           value = systemPrompt,
           onValueChange = { vm.systemPrompt.value = it },

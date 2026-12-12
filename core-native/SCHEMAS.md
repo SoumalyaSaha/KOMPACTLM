@@ -128,7 +128,7 @@ All keys optional:
 ```json
 {
   "v": 1,
-  "maxTokens": 128,        // clamped to [1, 8192] and to nCtx - promptTokens
+  "maxTokens": 2048,       // default 2048; clamped to [1, 8192] and to nCtx - promptTokens
   "temperature": 0.7,      // <= 0 selects greedy sampling
   "topK": 40,
   "topP": 0.95,
@@ -184,9 +184,16 @@ on the engine mutex.
   "tokPerSec": 25.7,        // generatedTokens / decodeMs
   "kvReused": 0,            // tokens of KV prefix that were reused
   "turnsDropped": 0,        // messages dropped to fit the context
+  "hitOutputLimit": false,  // true when decode stopped because generatedTokens == maxTokens
   "windowTokPerSec": [26.1, 25.4, 25.9]
 }
 ```
+
+`hitOutputLimit` is set only when the token cap itself ended the decode; `EOS`,
+`cancel`, and a sink error leave it `false`. It is a signal to the UI, not an
+error: the text produced so far is valid and is still delivered. Kotlin surfaces
+it as `GenerationStats.hitOutputLimit` and `RealEngine`/`ChatViewModel` show a
+status telling the user to raise **Max output tokens**.
 
 `windowTokPerSec` is throughput over consecutive ~5 s windows of the decode
 loop, plus a final partial window. Empty when the generation is shorter than

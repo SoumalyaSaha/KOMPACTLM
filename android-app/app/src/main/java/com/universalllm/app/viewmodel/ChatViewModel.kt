@@ -25,12 +25,20 @@ class ChatViewModel(private val engine: Engine, private val session: AppSession)
   val temperatureOverride = MutableStateFlow<Float?>(null)
   val topPOverride = MutableStateFlow<Float?>(null)
   val topKOverride = MutableStateFlow<Int?>(null)
+  val maxTokensOverride = MutableStateFlow<Int?>(null)
   val systemPrompt = MutableStateFlow("")
   val loaded = session.loaded
   val busy = session.busy
   private val defaults = engine.getDefaults().stateIn(viewModelScope, SharingStarted.Eagerly, ModelDefaults())
-  val sampler = combine(defaults, temperatureOverride, topPOverride, topKOverride) { d, t, p, k -> d.uiSampler(t,p,k) }
-    .stateIn(viewModelScope, SharingStarted.Eagerly, ModelDefaults().uiSampler(null,null,null))
+  val sampler = combine(
+    defaults,
+    temperatureOverride,
+    topPOverride,
+    topKOverride,
+    maxTokensOverride,
+  ) { d, t, p, k, m ->
+    d.uiSampler(t, p, k).copy(maxTokens = (m ?: d.maxTokens).coerceIn(1, 32_768))
+  }.stateIn(viewModelScope, SharingStarted.Eagerly, ModelDefaults().uiSampler(null, null, null))
   private var stopRequested = false
   fun onInputChange(text: String) { input.value = text }
 
@@ -43,7 +51,7 @@ class ChatViewModel(private val engine: Engine, private val session: AppSession)
     isGenerating.value = true
     stopRequested = false
     status.value = null
-    val params = defaults.value.uiSampler(temperatureOverride.value, topPOverride.value, topKOverride.value)
+    val params = sampler.value
     val prompt = withUiSystemPrompt(history, systemPrompt.value)
     viewModelScope.launch {
       val answer = StringBuilder()
@@ -63,8 +71,22 @@ class ChatViewModel(private val engine: Engine, private val session: AppSession)
             is TokenEvent.Done -> {
               terminal = true
               val stats = event.stats
-              status.value = if (stats.cancelled) "Generation stopped" else null
-              session.lastRequest.value = AppSession.RequestRecord(text, if (stats.cancelled) "Stopped" else "Done", stats.generatedTokens, stats)
+              status.value = when {
+                stats.cancelled -> "Generation stopped"
+                stats.hitOutputLimit ->
+                  "Stopped at the ${stats.generatedTokens}-token output limit. Raise Max output tokens in the chat settings."
+                else -> null
+              }
+              session.lastRequest.value = AppSession.RequestRecord(
+                text,
+                when {
+                  stats.cancelled -> "Stopped"
+                  stats.hitOutputLimit -> "Limit"
+                  else -> "Done"
+                },
+                stats.generatedTokens,
+                stats,
+              )
             }
             is TokenEvent.Error -> {
               terminal = true

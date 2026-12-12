@@ -99,7 +99,8 @@ class FriendUiContractTest {
   @Test fun refusedLoadSurfacesExplanationAndRetainsDeletionSafety() = uiTest {
     val f = FakeEngine()
     val s = AppSession().apply { loaded.value = AppSession.Loaded(model,load) }
-    val vm = LibraryViewModel(f,s)
+    // Deletion hops to IO in production; use the test scheduler so this assertion is deterministic.
+    val vm = LibraryViewModel(f, s, StandardTestDispatcher(testScheduler))
     vm.load(model); runCurrent()
     assertNull(s.loaded.value)
     assertTrue(vm.notice.value.orEmpty().contains("Missing shard"))

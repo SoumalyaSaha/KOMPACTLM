@@ -293,6 +293,7 @@ class RealEngine(
                             decodeMs = stats.decodeMs,
                             tokPerSec = stats.tokPerSec,
                             cancelled = stats.cancelled,
+                            hitOutputLimit = stats.hitOutputLimit,
                         ),
                     ),
                 )

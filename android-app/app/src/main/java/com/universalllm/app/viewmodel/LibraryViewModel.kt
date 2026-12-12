@@ -11,7 +11,11 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-class LibraryViewModel(private val engine: Engine, private val session: AppSession) : ViewModel() {
+class LibraryViewModel(
+  private val engine: Engine,
+  private val session: AppSession,
+  private val ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
+) : ViewModel() {
   val models = MutableStateFlow<List<LocalModel>>(emptyList())
   val filter = MutableStateFlow("")
   val isLoading = MutableStateFlow(true)
@@ -20,6 +24,13 @@ class LibraryViewModel(private val engine: Engine, private val session: AppSessi
   val notice = MutableStateFlow<String?>(null)
   val busy = session.busy
   val loaded = session.loaded
+
+  // Kept in the ViewModel (Activity-scoped) rather than in composable `rememberSaveable` state:
+  // the Library tab is removed from composition when another tab is selected, which used to
+  // reset the user's chosen context window. Survives tab switches + rotation.
+  val autoFitContext = MutableStateFlow(true)
+  val contextLength = MutableStateFlow(4096)
+
   private val defaults = engine.getDefaults().stateIn(viewModelScope, SharingStarted.Eagerly, ModelDefaults())
 
   init {
@@ -34,6 +45,21 @@ class LibraryViewModel(private val engine: Engine, private val session: AppSessi
   fun requestDelete(model: LocalModel) { if (!busy.value) deleteCandidate.value = model }
   fun dismissDelete() { deleteCandidate.value = null }
 
+  /**
+   * Dragging the slider means "custom". Values snap to 64 tokens so the thumb is stable while
+   * still allowing sensible sizes (2048, 4096, 8192...) instead of the old 252-token ticks.
+   */
+  fun chooseCustomContext(tokens: Int) {
+    autoFitContext.value = false
+    setContextLength(tokens)
+  }
+
+  fun setContextLength(tokens: Int) {
+    contextLength.value = roundContextTokens(tokens)
+  }
+
+  fun setAutoFit(enabled: Boolean) { autoFitContext.value = enabled }
+
   fun confirmDelete() {
     val model = deleteCandidate.value ?: return
     if (!busy.compareAndSet(false, true)) return
@@ -45,7 +71,7 @@ class LibraryViewModel(private val engine: Engine, private val session: AppSessi
           engine.eject().firstOrNull() ?: error("No eject result; model was not deleted.")
           session.clearLoaded()
         }
-        withContext(Dispatchers.IO) { engine.deleteModel(model.path) }
+        withContext(ioDispatcher) { engine.deleteModel(model.path) }
       } catch (e: CancellationException) { throw e }
       catch (e: Exception) { notice.value = e.message ?: "Model could not be deleted." }
       finally { busy.value = false }
@@ -81,3 +107,13 @@ class LibraryViewModel(private val engine: Engine, private val session: AppSessi
     }
   }
 }
+
+/** Shared by the slider + any future text entry; keeps the request on a 64-token boundary. */
+internal fun roundContextTokens(tokens: Int): Int {
+  val clamped = tokens.coerceIn(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)
+  return ((clamped + CONTEXT_STEP / 2) / CONTEXT_STEP) * CONTEXT_STEP
+}
+
+internal const val MIN_CONTEXT_TOKENS = 512
+internal const val MAX_CONTEXT_TOKENS = 32_768
+internal const val CONTEXT_STEP = 64

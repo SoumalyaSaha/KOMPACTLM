@@ -988,10 +988,13 @@ image exists; no `Engine` contract change. Original `Engine`, `FakeEngine`, stan
 over my app; returned overlay replaces only contract-ready viewmodels + screens.
 
 **Library loading.** **Context window for next load** offers **AutoFit** (`nCtx=null`, largest
-safe planner context) or **Custom** with a 512..32,768 slider; `LibraryViewModel.load`
-accepts `requestedCtx`, maps it to `LoadConfig.nCtx`. Custom can't exceed actual
-`autoFitCtx`; currently loaded ctx isn't resized - eject + reload. Separate **Minimum
-AutoFit** in Local Model Defaults maps `minAutoFitCtx`, not this per-load window. 
+safe planner context) or **Custom**: a continuous 512..32,768 slider rounded to a
+**64-token grid**, with 2k/4k/8k/16k/32k preset chips. The selection is held in the
+Activity-scoped `LibraryViewModel`, so tab switches and rotation cannot reset it; dragging
+selects Custom and tracks the finger. `LibraryViewModel.load` accepts `requestedCtx`, maps
+it to `LoadConfig.nCtx`. Custom can't exceed actual `autoFitCtx`; currently loaded ctx isn't
+resized - eject + reload. Separate **Minimum AutoFit** in Local Model Defaults maps
+`minAutoFitCtx`, not this per-load window. 
 
 **ViewModels:** `ChatViewModel`, `ExploreViewModel`, `LibraryViewModel`, `LoadedViewModel`,
 `DefaultsViewModel`, `TaskManagerViewModel`. Key mappings: `Token.text`, `Done.stats`,
@@ -1295,12 +1298,115 @@ guess. `nCtx` can still only be AutoFit or explicit `nCtx <= planner.autoFitCtx`
 
 ### 13.3 Tests + separate branches
 
-`ContextCompressorTest` +4. **183 / 183**; `assembleDebug`, `assembleRelease`, `testDebugUnitTest`;
+`ContextCompressorTest` +4. **186 / 186** after the 2026-12-12 fixes; `assembleDebug`, `assembleRelease`, `testDebugUnitTest`;
 release `zipalign`, `apksigner`, `SMOKE_*=0`. Actual JNI C++ + Kotlin compiled. We did **not**
 run 7B + measure speed; pure unit tests use injected `countTokens` + `summarize`, not a real
 summarization-quality benchmark. 
 
 ```text
 main                       feature/auto-context-compression merged; CPU intact
-experiment/vulkan-gpu      pushed; GGML_VULKAN=ON + n_gpu_layers=-1; UNTESTED; no merge
+experiment/vulkan-gpu      pushed; GGML_VULKAN=ON + n_gpu_layers=-1; device build crashes; no merge
 ```
+
+---
+
+## 14. Context-slider + output-limit fixes, and refused features (2026-12-12)
+
+### 14.1 Library context slider (root cause + fix)
+
+**Symptom.** The "Context window for next load" slider jumped back / reset when the user
+switched tabs or rotated, and the thumb did not follow the finger.
+
+**Root cause.** The selection was `rememberSaveable` state inside the Library composable, so
+leaving the tab destroyed it. The old control also had 127 discrete steps of ~252 tokens,
+which is why only odd values such as 1,772 or 21,680 could be selected; the thumb snapped to
+the nearest tick instead of tracking.
+
+**Fix.** Selection now lives in the Activity-scoped `LibraryViewModel`
+(`autoFitContext`, `contextLength`), so tab switches and configuration changes keep it.
+`chooseCustomContext` selects Custom; `roundContextTokens` clamps to **512..32,768** and
+rounds to a **64-token** grid; the track is continuous; preset chips are 2k/4k/8k/16k/32k.
+The requested value is still capped by the planner's measured `autoFitCtx` at load time.
+
+**On-device evidence (release APK, realme RMX3990, 2026-12-12).**
+`uiautomator` shows the preset chips and `21,760 tokens requested` after tapping the track
+(`21,760 % 64 = 0`), the same value after switching to Chat and back, and the planner refusal
+`Requested context 21760 exceeds the 8192-token AutoFit limit` for SmolLM2-135M. Selecting the
+4k preset loaded successfully at `4,096 ctx` (4 threads, batch 256, 199 ms).
+
+### 14.2 Output cap: default and visibility
+
+**Symptom.** Answers seemed to stop mid-sentence and users could not tell why.
+
+**Fix.** `ModelDefaults.maxTokens` / `SamplerParams.maxTokens` default **512 -> 2048**. The
+chat sampling sheet has an explicit **Max output tokens** slider (128..16,384, rounded to 128,
+capped by the loaded context). Native `generate` now reports `hitOutputLimit`, set only when
+decode ended because `generatedTokens == maxTokens`; it is threaded through
+`NativeEngine.GenStats`, `GenerationStats.hitOutputLimit`, and `ChatViewModel`. The UI then
+shows `Stopped at the N-token output limit. Raise Max output tokens in the chat settings.`
+EOS, user cancel, and sink errors do not set it.
+
+**On-device evidence.** Sampling sheet showed `Max output tokens: 2048` by default. After
+dragging it to 128 and asking `Count the numbers from 1 to 500`, generation ended mid-word
+with the exact status `Stopped at the 128-token output limit. Raise Max output tokens in the
+chat settings.` (`uiautomator` dump, release APK).
+
+### 14.3 Tests + build
+
+**186/186** host tests (`ContextWindowSelectionTest` +3 for 64-token rounding/clamping;
+existing suites unchanged). `testDebugUnitTest`, `assembleDebug`, `assembleRelease` pass;
+`zipalign -c -P 16 4` exit 0; `apksigner verify` exit 0; release manifest `SMOKE_*` entries 0;
+release `.so` still CPU-only (`GGML_VULKAN=OFF`, `n_gpu_layers=0`), NEON/DOTPROD/FP16.
+
+### 14.4 Vulkan experiment result (not merged)
+
+The branch now **builds** (host MinGW-w64 + `vulkan.hpp` headers + `glslc` + manual
+`SPIRV-Headers` config), but loading **crashes on the test phone before any layer runs**,
+including with `n_gpu_layers=1`:
+
+```text
+llama_prepare_model_devices: using device Vulkan0 (Adreno (TM) 710) - 7669 MiB free
+Fatal signal 11 (SIGSEGV), fault addr 0x0, in DefaultDispatch
+  #01 vk::Device::getBufferAddress<...>   (vulkan_funcs.hpp:9370)
+  #02 ggml_vk_create_buffer_device        (ggml-vulkan-buffers.cpp:229)
+  #03 ggml_vk_init_iq_grids
+  #05 ggml_backend_vk_host_buffer_type
+  #06 llama_model_base::load_tensors
+```
+
+The dynamic Vulkan dispatcher's `vkGetBufferDeviceAddress` entry is null on this
+driver/build, so the indirect call faults. This is a **backend/driver compatibility failure,
+not an offload-tuning problem**; nothing was benchmarked and no speedup is claimed. `main`
+stays CPU-only. Details: `C:\Projects\universal-llm-vulkan\VULKAN_EXPERIMENT.md`.
+
+**GPU tiering reality.** Android phones are UMA: the Adreno GPU has no separate VRAM pool to
+migrate layers into. llama.cpp assigns tensors with `n_gpu_layers`; it does not dynamically
+move layers between GPU, RAM, and storage mid-generation. Storage "streaming" is the existing
+mmap + page-cache path, not a managed tier.
+
+### 14.5 Image generation (refused, not implemented)
+
+SD1.5/SDXL GGUFs that users tried (`stable-diffusion-v1-5...Q8_0`,
+`sdxl_lightning_4step.q4_0`, `WAI-NSFW-illustrious-SDXL...Q4_K_S`) are diffusion models, not
+LLMs. The planner correctly refuses them: no LLM KV metadata / unsupported architecture ->
+`kvPerToken=null`, `canLoad=false`, `TooLarge` planning outcome. The pinned llama.cpp text
+engine cannot execute them. A separate runtime (for example `stable-diffusion.cpp`) plus its
+own native lib, model loader, and UI would be required; none of that is in this repo or
+claimed to work. `mmproj` files alone are vision projectors, not base models.
+
+### 14.6 Uninstall behaviour
+
+Models live in internal `filesDir/models` (and optionally app-specific external storage).
+`android:allowBackup="false"` and no cloud copy means **uninstalling the app deletes all
+downloaded models**; reinstalling starts empty. `adb install -r` normally preserves data, but
+switching between differently-signed or debug/release packages can clear app data - re-check
+the Library after any such install.
+
+### 14.7 Honest gaps
+
+* Vulkan is a proven crash on this device; no phone with a different driver was tested.
+* Slider persistence was verified across tab switches; rotation uses the same ViewModel but
+  was not separately re-tested after the final build.
+* The output-limit test used SmolLM2-135M at 4k context; larger models were not re-run after
+  the debug/release reinstall (their model files had been removed from the test phone).
+* Image generation and true GPU/RAM/storage tiering remain unimplemented.

@@ -417,7 +417,7 @@ debug-only.
 **Tests + builds (real repo + clean scratch):**
 
 ```text
-testDebugUnitTest    183/183   (original 170 + FriendUiContractTest 8 + companyImageUrl test 1 + ContextCompressorTest 4; HANDOFF)
+testDebugUnitTest    186/186   (original 170 + FriendUiContractTest 8 + companyImageUrl test 1 + ContextCompressorTest 4 + ContextWindowSelectionTest 3; HANDOFF 14)
 assembleDebug        PASS
 assembleRelease      PASS   (signed in verified local keystore setup)
 zipalign -c -P 16 4 PASS
@@ -427,6 +427,15 @@ app name             KOMPACTLM
 device               realme RMX3990 e3e8175b; debug install + launch; no FATAL
 rendered tabs        Chat / Explore / Library / Loaded / Task Mgr + KOMPACTLM
 ```
+
+**2026-12-12 re-verification (release APK, same device):** 186/186 tests; build, align,
+sign, `SMOKE_*` = 0 as above. Library shows 2k/4k/8k/16k/32k presets and a continuous
+512..32,768 slider snapped to 64 tokens (`21,760` observed, `21,760 % 64 = 0`); the value
+survived switching to Chat and back. Planner refused `21,760 > 8,192` AutoFit for SmolLM2-135M
+and loaded the 4k preset instead. Sampling sheet defaulted to `Max output tokens: 2048`; with
+it set to 128, chat ended mid-answer with `Stopped at the 128-token output limit. Raise Max
+output tokens in the chat settings.` Vulkan branch still crashes in
+`vk::Device::getBufferAddress` during model load and remains unmerged (HANDOFF 14.4).
 
 **Contract mapping retained:** `Token.text`; `Done.stats`; `cancelled`; `systemPrompt`
 prepended once; `temperature/topP/topK`; persisted `maxTokens`; `nCtx=null` AutoFit;

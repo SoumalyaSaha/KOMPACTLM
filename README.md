@@ -26,11 +26,35 @@ guardrail, calibration buttons, staff picks, rotation/device verification.
 | M5 public `Engine`, `RealEngine`, `InferenceService`, hardening, signed release | **DONE** — 30-min soak, airplane mode, notification EJECT, telemetry 500 ms, defaults persistence + sanitization, process-death safe, signed `app-release.apk`, `zipalign -c -P 16`, clean install |
 | Friend Compose UI merged + RealEngine | **DONE** — Chat, Explore, Library, Loaded, Task Manager, Local Model Defaults; 8 UI contract tests; merged scratch + real app + release checks passed; `POST_NOTIFICATIONS` requested at appropriate time; on-device launch + rendered-tab check passed |
 
-**183/183** host tests. Full evidence: [HANDOFF.md](HANDOFF.md); pins:
+**186/186** host tests. Full evidence: [HANDOFF.md](HANDOFF.md); pins:
 [VERSIONS.md](VERSIONS.md); shapes: `core-native/SCHEMAS.md`. Committed `M1`…`M5`
 commits pushed to `origin/main`. Known limits are listed honestly in HANDOFF §9/§10
 and VERSIONS §9; `BUILD_SPEC.md` remains authoritative; `AGENT_SPEC.md`,
 `UI_BRIEF.md`, `REPORT.md` are not in this repo.
+
+### Latest hardening (2026-12-12)
+
+* **Library context window survives navigation.** The selection lives in the
+  Activity-scoped `LibraryViewModel`, not in composable `rememberSaveable`.
+  Dragging the slider selects **Custom** and follows the finger; the track is
+  continuous and rounds to a **64-token** grid. Presets: 2k, 4k, 8k, 16k, 32k,
+  plus AutoFit. The planner still caps Custom at the measured `autoFitCtx`.
+* **Answers no longer stop at 512 tokens by default.** `maxTokens` now defaults
+  to **2048** in `ModelDefaults`/`SamplerParams`, and the chat sampling sheet has
+  an explicit **Max output tokens** control.
+* **Output-limit stops are visible.** Native `generate` returns
+  `hitOutputLimit` when decode ends because the cap was reached; it flows through
+  JNI, `NativeEngine.GenStats`, `GenerationStats`, and `ChatViewModel`, which
+  shows `Stopped at the N-token output limit. Raise Max output tokens in the
+  chat settings.` EOS/cancel are not misreported as a cap.
+* Verified with 186 host tests (`testDebugUnitTest`), `assembleDebug`,
+  `assembleRelease`, `zipalign -c -P 16`, `apksigner`, and release `SMOKE_*` = 0.
+
+**Not supported:** image generation (SD1.5/SDXL) and GPU offload on `main`.
+The pinned llama.cpp text engine cannot run diffusion GGUFs, and `main` is built
+with `GGML_VULKAN=OFF`, `n_gpu_layers=0`. A separate diffusion runtime or the
+unmerged `experiment/vulkan-gpu` branch would be required; neither is claimed to
+work. See HANDOFF 12 and 14.
 
 ## The contract (§12B)
 
@@ -179,7 +203,10 @@ split GGUF shards downloaded sequentially; HF `lfs.oid` is the content hash;
 gated repos need `hfToken`. Local GGUF can also be `adb push`ed (debug
 `run-as`) or imported; `LocalModelStore` discovers any `*.gguf`. Nothing is
 bundled; no model support is invented. Recommended quant Q4_K_M when a repo
-offers it. External app dir remains for dev/import.
+offers it. External app dir remains for dev/import. The app sets
+`android:allowBackup="false"`, so **uninstalling KOMPACTLM deletes downloaded
+models** (internal `filesDir/models` and app-specific external storage); there is
+no cloud copy and no model export. Re-download after reinstall.
 
 ## Test device baseline
 

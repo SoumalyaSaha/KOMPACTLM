@@ -63,7 +63,7 @@ data class SamplerParams(
     val topK: Int = 40,
     val minP: Float = 0.05f,
     val repeatPenalty: Float = 1.1f,
-    val maxTokens: Int = 512,
+    val maxTokens: Int = 2048,
     val seed: Int = -1,
 )
 
@@ -111,6 +111,11 @@ data class GenerationStats(
     val decodeMs: Double,
     val tokPerSec: Double,
     val cancelled: Boolean,
+    /**
+     * True when the native loop stopped because `maxTokens` was reached, not because the model
+     * emitted an end-of-generation token. Defaults false so older callers stay source-compatible.
+     */
+    val hitOutputLimit: Boolean = false,
 )
 
 sealed interface TokenEvent {
@@ -147,7 +152,7 @@ data class ModelDefaults(
     val temperature: Float = 0.7f,
     val topP: Float = 0.95f,
     val topK: Int = 40,
-    val maxTokens: Int = 512,
+    val maxTokens: Int = 2048,
     val prefetch: Boolean = false,
     val hfToken: String = "",
 )

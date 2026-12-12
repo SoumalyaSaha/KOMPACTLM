@@ -1,5 +1,7 @@
 package com.universalllm.app.ui
 
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -31,7 +33,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -57,6 +58,8 @@ fun LibraryScreen(
   val loadingPath by vm.loadingPath.collectAsStateWithLifecycle()
   val deleteCandidate by vm.deleteCandidate.collectAsStateWithLifecycle()
   val loaded by vm.loaded.collectAsStateWithLifecycle()
+  val autoFitContext by vm.autoFitContext.collectAsStateWithLifecycle()
+  val contextLength by vm.contextLength.collectAsStateWithLifecycle()
   var requestedPath by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
   androidx.compose.runtime.LaunchedEffect(loaded, loadingPath) {
     if (requestedPath != null && loaded?.model?.path == requestedPath && loadingPath == null) {
@@ -96,39 +99,51 @@ fun LibraryScreen(
 
     // Per-load context selection. `AutoFit` sends nCtx=null; explicit sends nCtx.
     // This changes the *next* load; it cannot resize an already loaded model.
-    var autoFitContext by rememberSaveable { mutableStateOf(true) }
-    var contextLength by rememberSaveable { mutableStateOf(2048) }
     SectionTitle("Context window for next load")
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
       FilterChip(
         selected = autoFitContext,
-        onClick = { autoFitContext = true },
+        onClick = { vm.setAutoFit(true) },
         label = { Text("AutoFit") },
         enabled = !busy
       )
       FilterChip(
         selected = !autoFitContext,
-        onClick = { autoFitContext = false },
+        onClick = { vm.setAutoFit(false) },
         label = { Text("Custom") },
         enabled = !busy
       )
     }
     Text(
-      if (autoFitContext) "Largest safe context chosen by planner"
-      else "%,d tokens".format(contextLength),
+      if (autoFitContext) "Largest safe context chosen by the planner"
+      else "%,d tokens requested".format(contextLength),
       style = MaterialTheme.typography.bodySmall,
       color = MaterialTheme.colorScheme.onSurfaceVariant
     )
     Slider(
       value = contextLength.toFloat(),
-      onValueChange = { contextLength = it.toInt().coerceIn(512, 32_768) },
+      // Dragging selects Custom. Values are rounded to 64 tokens, not to 128 coarse ticks, so
+      // the thumb follows the finger instead of jumping back to a fixed value.
+      onValueChange = { vm.chooseCustomContext(it.toInt()) },
       valueRange = 512f..32_768f,
-      steps = 127,
-      enabled = !autoFitContext && !busy,
+      enabled = !busy,
       modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
     )
+    Row(
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      modifier = Modifier.horizontalScroll(rememberScrollState())
+    ) {
+      listOf(2048, 4096, 8192, 16_384, 32_768).forEach { preset ->
+        FilterChip(
+          selected = !autoFitContext && contextLength == preset,
+          onClick = { vm.chooseCustomContext(preset) },
+          label = { Text("${preset / 1024}k") },
+          enabled = !busy
+        )
+      }
+    }
     Text(
-      "512 minimum · 32,768 maximum · already loaded model unchanged; eject + reload",
+      "512 min, 32,768 max. Already loaded model unchanged; eject + reload to apply.",
       style = MaterialTheme.typography.bodySmall,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
       modifier = Modifier.padding(bottom = 4.dp)
