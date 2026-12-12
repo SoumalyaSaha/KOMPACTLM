@@ -1374,10 +1374,28 @@ Fatal signal 11 (SIGSEGV), fault addr 0x0, in DefaultDispatch
   #06 llama_model_base::load_tensors
 ```
 
-The dynamic Vulkan dispatcher's `vkGetBufferDeviceAddress` entry is null on this
-driver/build, so the indirect call faults. This is a **backend/driver compatibility failure,
-not an offload-tuning problem**; nothing was benchmarked and no speedup is claimed. `main`
-stays CPU-only. Details: `C:\Projects\universal-llm-vulkan\VULKAN_EXPERIMENT.md`.
+**Corrected root cause (host probe, 2026-12-12).** The earlier note here called this a
+"driver compatibility failure." That was **wrong**; a direct Vulkan probe on the phone shows
+the driver is fine:
+
+```text
+device: Adreno (TM) 710  apiVersion=1.1.128          # the *device* is Vulkan 1.1
+extensions: 90, VK_KHR_buffer_device_address=YES
+core name vkGetBufferDeviceAddress    : NULL         # always, even with BDA enabled
+ext  name vkGetBufferDeviceAddressKHR : NON-NULL      # when the extension is enabled
+vkGetBufferDeviceAddressKHR -> 0x4000028000  (NON-ZERO, BDA WORKS)
+```
+
+So the Adreno 710 implements buffer-device-address correctly, but only under the
+extension entry point `vkGetBufferDeviceAddressKHR`, because it is a **Vulkan 1.1** device.
+ggml's `ggml_vk_instance_init` checks `vkEnumerateInstanceVersion` (the *loader* reports
+1.4.0) instead of the physical device's `apiVersion` (1.1.128), so it thinks core Vulkan 1.2
+is present and calls the 1.2-core `vkGetBufferDeviceAddress`. That symbol is null on a 1.1
+device -> indirect call to 0x0 -> SIGSEGV in `ggml_vk_create_buffer_device`. It also never
+enables `VK_KHR_buffer_device_address`, which is required on 1.1. This is a **ggml software
+bug on Vulkan-1.1 devices, not a broken GPU driver**. It is fixable in ggml by enabling the
+extension and resolving the `KHR` entry point when the device is < 1.2; that patch has not
+been built or benchmarked yet, so `main` stays CPU-only and no speedup is claimed.
 
 **Clean-install re-test (requested after a suspected stale APK).** Uninstalled the app
 completely, installed the Vulkan APK fresh, and pushed the official
@@ -1386,7 +1404,7 @@ SHA-256 `bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517`). The
 then crashed at 6 s in the **same** stack (`vk::Device::getBufferAddress` -> 
 `ggml_vk_create_buffer_device` -> `ggml_vk_init_iq_grids` -> `load_tensors`). There was no
 prefill and therefore no Vulkan prefill/decode number. The **same model on the CPU release
-build loads (30,976 ctx) and generated a reply**, so the failure is the Vulkan backend/driver
+build loads (30,976 ctx) and generated a reply**, so the failure is the Vulkan symbol-resolution
 path, not the APK installation or the GGUF file.
 
 **GPU tiering reality.** Android phones are UMA: the Adreno GPU has no separate VRAM pool to
@@ -1414,7 +1432,7 @@ the Library after any such install.
 
 ### 14.7 Honest gaps
 
-* Vulkan is a proven crash on this device; no phone with a different driver was tested.
+* Vulkan crashes on this device because ggml resolves the Vulkan-1.2-core `vkGetBufferDeviceAddress`, which is null on the phone's Vulkan-1.1 driver; a host probe proves the driver's `vkGetBufferDeviceAddressKHR` works and returns `0x4000028000`. It is a fixable ggml symbol/version-check bug, not yet patched or benchmarked; no other phone was tested.
 * Slider persistence was verified across tab switches; rotation uses the same ViewModel but
   was not separately re-tested after the final build.
 * The output-limit test used SmolLM2-135M at 4k context; larger models were not re-run after
