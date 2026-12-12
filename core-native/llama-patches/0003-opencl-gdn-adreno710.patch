@@ -1,0 +1,22 @@
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 635dcc0..7c99c19 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -5493,10 +5493,13 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ 
+             const bool is_partial_reduce = (lanes_per_column != 1) && (lanes_per_column < sg_size);
+             int use_qcom_shuffle = 0;
+-            if (is_partial_reduce) {
+-                if (backend_ctx->has_qcom_subgroup_shuffle) {
+-                    use_qcom_shuffle = 1;
+-                }
++            // EXPERIMENT (Adreno 710): the cl_qcom_subgroup_shuffle reduction
++            // produced corrupted GDN state on the Adreno 710 in Qwen3.5-0.8B,
++            // while the shared-memory reduction was correct. This kernel was
++            // tuned for the Adreno 750. Keep the shuffle path off unless it can
++            // be validated on the target GPU.
++            if (is_partial_reduce && backend_ctx->has_qcom_subgroup_shuffle && getenv("ULLM_GDN_QCOM_SHUFFLE")) {
++                use_qcom_shuffle = 1;
+             }
+             for (int kda = 0; kda < 2; kda++) {
+                 for (int tgpp = 0; tgpp < 2; tgpp++) {

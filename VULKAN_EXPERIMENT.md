@@ -1,6 +1,75 @@
-# Experimental: Vulkan GPU + CPU offloading
+# Experimental: GPU offloading on the Adreno 710 (Vulkan 1.1 + OpenCL 3.0)
 
-**Status: PREPARED, NOT BUILT, NOT TESTED, NOT MERGED.** `main` remains CPU-only.
+**Status: EXPERIMENTAL. It runs on the test phone, but GPU is slower than CPU for
+quantised models. NOT MERGED.** `main` remains CPU-only.
+
+Test phone: realme RMX3990, Snapdragon 7s Gen 2 (SM7435), Adreno 710, Android 16,
+8 GB RAM.
+
+## Result summary (2026-12-12)
+
+| Model / path | prefill | decode | output |
+|---|---|---|---|
+| Qwen3.5-0.8B Q4_K_M, **CPU** (0 GPU layers) | 354 ms / 22 tok (62 tok/s) | **16.83 tok/s** | correct |
+| Qwen3.5-0.8B Q4_K_M, **Adreno OpenCL** (all layers on GPU) | 2393 ms / 22 tok (9.2 tok/s) | **4.81 tok/s** | identical to CPU |
+| SmolLM2-135M F16, **CPU** | - | 10.1 tok/s | reference |
+| SmolLM2-135M F16, **Vulkan** (31/31 layers) | - | **16.4 tok/s** | identical to CPU |
+
+Long run: 384 generated tokens, ctx 512, flash attention disabled, F16 KV, same
+build for both rows. Both paths produced the same text (e.g. "Deep blue waves
+roll, / Shallow foam breaks, / And the ocean sleeps.").
+
+So: Vulkan gives a real 1.6x win for an **F16** model, but this GPU cannot run
+**quantised** models on Vulkan at all, and the OpenCL path that can run them is
+3.5x slower than the CPU. For this phone the CPU remains the best choice.
+
+## Why quantised models don't run on Vulkan here
+
+All of this was verified on the device.
+
+1. **The loader reports Vulkan 1.4.0, the device is 1.1.128.** ggml checked the
+   instance version, then called the Vulkan-1.2-core `vkGetBufferDeviceAddress`
+   (NULL on a 1.1 device) without enabling `VK_KHR_buffer_device_address`.
+   Fixed: enable the extension and dispatch to the `KHR` alias on `<1.2`
+   devices. Probe evidence: core address NULL, `...KHR` returns a real
+   `0x4000028000`.
+2. **Shaders were built for Vulkan 1.2/1.3.** On a 1.1 device
+   `vkCreateComputePipeline` then fails. Fixed with an experiment-only
+   `GGML_VK_TARGET_ENV` override; all 1244 shaders were rebuilt at `vulkan1.1`
+   (SPIR-V 1.3, `spirv-val --target-env vulkan1.1` passes).
+3. **1.2 feature structs are ignored on 1.1.** `VkPhysicalDeviceVulkan12Features`
+   in the create pNext is invalid on a 1.1 device, so `shaderFloat16`,
+   `shaderInt8`, BDA and 8-bit storage were never enabled. Fixed by unlinking it
+   and enabling `VkPhysicalDeviceShaderFloat16Int8Features`,
+   `VkPhysicalDeviceBufferDeviceAddressFeaturesKHR` and
+   `VkPhysicalDevice8BitStorageFeatures` (plus `VK_KHR_8bit_storage`).
+4. **The driver cannot compile 8-bit storage shaders.** Even with every feature
+   enabled, `vkCreateComputePipeline` returns `VK_ERROR_UNKNOWN` (-13) for
+   `matmul_quant_f32_f16acc`, and for a 12-line minimal shader whose only
+   feature is a `uint8_t` storage buffer. `matmul_f16` compiles fine. The
+   driver advertises `VK_KHR_8bit_storage` but cannot use it. Every quantised
+   matmul shader needs it, so **Q4/Q5/Q8 models cannot run on Vulkan on this
+   phone** without rewriting the quantised shaders to unpack from 32-bit words.
+   There is no runtime switch for that in ggml-vulkan.
+5. Flash attention also fails to compile (`flash_attn_f32_f16`), so the
+   experiment disables FA (and uses F16 KV, which non-FA requires).
+
+## Why OpenCL was tried, and what happened
+
+Qualcomm's OpenCL 3.0 driver (`/vendor/lib64/libOpenCL.so`, listed in
+`/vendor/etc/public.libraries.txt`) works from an app when the manifest
+declares `<uses-native-library android:name="libOpenCL.so">`, and
+`ggml-opencl` has hand-tuned Adreno kernels for Q4_K/Q6_K/Q8_0. With
+`GGML_OPENCL=ON` all layers load on the GPU and quantised models run.
+
+- The vendor `libOpenCL.so` must **not** be packaged into the APK (it depends on
+  `libcutils.so`, which an app cannot load). It is linked at build time only and
+  excluded from packaging; the device's public library is used at runtime.
+- **Gated DeltaNet was wrong on the GPU.** Qwen3.5's hybrid SSM blocks produced
+  corrupted output (repeated tokens) with the GDN kernel's
+  `cl_qcom_subgroup_shuffle` reduction, while the shared-memory reduction was
+  correct. That kernel is tuned for the Adreno 750. The shuffle path is now
+  off unless `ULLM_GDN_QCOM_SHUFFLE` is set in the environment.
 
 ## Branch contents
 
@@ -8,83 +77,35 @@ Only branch changes intended for review:
 
 ```diff
 # core-native/CMakeLists.txt
-set(GGML_VULKAN ON  CACHE BOOL "" FORCE)   # main has this OFF / not set
+set(GGML_VULKAN OFF ...)                  # this experiment build uses OpenCL
+set(GGML_OPENCL ON ...)                   # Adreno OpenCL 3.0 driver
 # core-native/jni/universal_llm.cpp
 modelParams.n_gpu_layers = -1;             # main uses 0; experimental full offload
+ctxParams.flash_attn_type = DISABLED;      # Vulkan 1.1 cannot compile the FA shader
+ctxParams.type_k = ctxParams.type_v = F16; # FA is required for quantised KV
 ```
 
-No Rust, no image-generation pipeline, no contract change, no streaming change. Local test scaffolding used to find build blockers is reverted; no Vulkan `.so`, shaders, keystore, model, credentials or generated build output is committed.
+The llama.cpp submodule is not tracked by this repository, so the three source
+edits it needs are kept as patches in `core-native/llama-patches/` (see its
+README). No Rust, no image-generation pipeline, no contract change, no streaming
+change. No keystore, model, credentials or generated build output is committed.
 
-## What this *could* test
+## What could still make GPU worthwhile
 
-Compare `main` CPU vs this branch, same phone + model + quant + prompt + `nCtx` + `maxTokens` + threads + KV + output + context + cold/warm + thermal + memory, verifying both output correctness + speed:
+- Re-write the quantised matmul shaders to unpack from 32-bit words, so Vulkan
+  does not need 8-bit storage. Large effort; the F16 Vulkan win (1.6x) suggests
+  the payoff exists.
+- Profile the OpenCL path for Qwen3.5: the hybrid SSM ops and per-op CPU/GPU
+  sync are the likely cost. It may be competitive for pure-attention models.
+- Any merge needs correct output, speed, memory, thermal, cancellation, eject
+  and streaming checks on target phones, with `main` CPU as the fallback.
 
-```text
-promptTokens / prefillMs * 1000
-generatedTokens / decodeMs * 1000
-total inference wall
-TTFT
-output equality
-memory pressure / watchdog
-```
+## Build prerequisites (host machine)
 
-`GenerationStats.tokPerSec` currently means **decode** rate. It doesn't show prefill speed. Vulkan may speed prefill + decode if supported, but no speedup is promised; `n_gpu_layers=-1` is full-offload experimentation, not tuned memory-safe selection. Start with `n_gpu_layers=1`, `4`, `16`, all; tune `n_batch`, `n_ubatch`, `nCtx`, KV, quantization; find per-model/device winner. Small models + CPU can be faster.
-
-## Build attempt: now builds, crashes at model load (2026-12-12)
-
-**Build got past the host-toolchain problem.** Installed WinLibs MinGW-w64 (UCRT)
-16.2.0 via `winget`; put MinGW `bin` and NDK `glslc` on `PATH`; cloned current
-Khronos Vulkan-Headers and put its `include` on `CPATH` (NDK 29 has `vulkan.h`
-but not the C++ `vulkan.hpp`); supplied a `SPIRV-HeadersConfig.cmake` via
-`SPIRV_HEADERS_DIR`/`SPIRV_HEADERS_PREFIX` (also set `CMAKE_MAKE_PROGRAM` to the
-SDK ninja). `vulkan-shaders-gen.exe` built and the arm64 `libuniversal_llm.so`
-linked. **No source workaround for the shader compiler remains.**
-
-**Runtime fails on the test phone (realme RMX3990, Adreno 710, Android 16), even
-with `n_gpu_layers=1`:**
-
-```text
-llama_prepare_model_devices: using device Vulkan0 (Adreno (TM) 710) - 7669 MiB free
-load_tensors: loading model tensors... (load_mode = mmap)
-Fatal signal 11 (SIGSEGV), fault addr 0x0, in DefaultDispatch
-  #01 vk::Device::getBufferAddress<vk::detail::DispatchLoaderDynamic, true>
-  #02 ggml_vk_create_buffer_device            ggml-vulkan-buffers.cpp:229
-  #03 ggml_vk_init_iq_grids
-  #05 ggml_backend_vk_host_buffer_type
-  #06 llama_model_base::load_tensors
-```
-
-**Corrected root cause: this is a ggml symbol/version-check bug, not a driver fault
-(2026-12-12).** A host Vulkan probe run on the phone shows the driver is fine:
-
-```text
-device: Adreno (TM) 710  apiVersion=1.1.128          # device is Vulkan 1.1
-extensions: 90, VK_KHR_buffer_device_address=YES
-core name vkGetBufferDeviceAddress    : NULL         # always, even with BDA enabled
-ext  name vkGetBufferDeviceAddressKHR : NON-NULL      # when the extension is enabled
-vkGetBufferDeviceAddressKHR -> 0x4000028000  (NON-ZERO, BDA WORKS)
-```
-
-`ggml_vk_instance_init` gates on `vk::enumerateInstanceVersion()`; the Android loader
-reports **1.4.0**, so the 1.2 check passes, but the physical device is only **1.1.128**.
-ggml therefore calls the Vulkan-1.2-core `vkGetBufferDeviceAddress`, which is null on a
-1.1 device, and never enables `VK_KHR_buffer_device_address`. The null indirect call
-faults in `ggml_vk_create_buffer_device`. The fix is to enable the extension and resolve
-`vkGetBufferDeviceAddressKHR` when the physical-device `apiVersion < 1.2`. **It has not
-been patched or benchmarked; no Vulkan speed/correctness number exists and this branch
-must not be merged.** The driver itself can do BDA (probe returned a real address).
-
-**Clean-install control (2026-12-12).** Uninstalled KOMPACTLM, installed this
-branch's signed APK fresh, pushed `Qwen3.5-0.8B-Q4_K_M.gguf` from
-`unsloth/Qwen3.5-0.8B-GGUF` (532,517,120 B, SHA-256
-`bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517`), launched,
-and ran `SMOKE_ENGINE`. It still faulted at the same
-`ggml_vk_create_buffer_device` line ~6 s into load. The identical GGUF on the
-`main` CPU release loads at 30,976 ctx and generates, so this is not a stale
-APK or a bad model file.
-
-## Build on a Vulkan-ready machine
-
-Prerequisites: Windows host C++ compiler + libs OR Linux host + tools; `glslc`; Vulkan headers + runtime; `SPIRV-Headers`; arm64 Android phone with Vulkan driver; complete supported GGUF; enough free disk + RAM; enough phone storage; appropriate `n_gpu_layers`. Android `libvulkan.so` runtime exists on device. Use NDK `glslc`, but build nested host shader generator with a **host** toolchain. Android SDK `sdkmanager shader-tools` isn't sufficient for `glslc`; NDK shader-tools supplies it. Use `git submodule update --init` for `core-native/llama.cpp`. Run the A/B checks above after building.
-
-**Do not merge** unless actual device tests prove supported operations, correct output, speed, memory, thermal + cancellation + eject + streaming behavior on target phones, and release checks still pass. Main CPU track remains the safe fallback.
+Windows host: MinGW-w64 (UCRT) on `PATH`, NDK `glslc`, Vulkan-Headers `include`
+on `CPATH`, `SPIRV-Headers` via `SPIRV_HEADERS_DIR`/`SPIRV_HEADERS_PREFIX`,
+`CMAKE_MAKE_PROGRAM` = SDK ninja. For the OpenCL build, OpenCL headers and the
+device `libOpenCL.so` via `ULLM_OPENCL_INCLUDE_DIR` / `ULLM_OPENCL_LIBRARY`
+(they are not in the NDK; the NDK's `libOpenCL.so` is a stub with no Adreno
+platform). Initialize the submodule with `git submodule update --init` and apply
+`core-native/llama-patches/*.patch`.

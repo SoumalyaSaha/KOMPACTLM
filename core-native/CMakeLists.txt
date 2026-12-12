@@ -40,8 +40,27 @@ set(LLAMA_CURL                 OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_IS_DEV         OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP                OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE                OFF CACHE BOOL "" FORCE)
-set(GGML_VULKAN                ON  CACHE BOOL "" FORCE)  # experimental branch; main stays CPU
+set(GGML_VULKAN                OFF CACHE BOOL "" FORCE)  # experiment: OpenCL path below
 set(GGML_BACKEND_DL            OFF CACHE BOOL "" FORCE)
+
+# EXPERIMENT (Adreno OpenCL): the Vulkan 1.1 driver on the Adreno 710 rejects
+# every shader that uses 8-bit storage, which blocks all quantised (Q4/Q5/Q8)
+# models there. Qualcomm ships a working OpenCL 3.0 driver (listed in
+# /vendor/etc/public.libraries.txt), and ggml-opencl has hand-tuned Adreno
+# kernels for Q4_0/Q4_K/Q6_K/Q8_0. Enable that backend for this experiment.
+# The header and library paths are supplied by the (Linux/Windows) build host
+# because the NDK does not ship OpenCL; see VULKAN_EXPERIMENT.md.
+set(GGML_OPENCL                     ON  CACHE BOOL "" FORCE)
+set(GGML_OPENCL_USE_ADRENO_KERNELS  ON  CACHE BOOL "" FORCE)
+# The binary-kernel DLL is only published for Windows-on-ARM; Android compiles
+# the same Adreno kernels from source, so never look for that library there.
+set(GGML_OPENCL_USE_ADRENO_BIN_KERNELS OFF CACHE BOOL "" FORCE)
+if(DEFINED ENV{ULLM_OPENCL_INCLUDE_DIR})
+    set(OpenCL_INCLUDE_DIR "$ENV{ULLM_OPENCL_INCLUDE_DIR}" CACHE PATH "" FORCE)
+endif()
+if(DEFINED ENV{ULLM_OPENCL_LIBRARY})
+    set(OpenCL_LIBRARY "$ENV{ULLM_OPENCL_LIBRARY}" CACHE FILEPATH "" FORCE)
+endif()
 
 if(ANDROID)
     # Fixed ISA baseline for the device class: ARMv8.2 + DotProd + fp16.

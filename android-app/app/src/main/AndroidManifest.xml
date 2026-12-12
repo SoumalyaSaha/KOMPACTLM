@@ -14,6 +14,11 @@
         android:label="KOMPACTLM"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
+        <!-- EXPERIMENT (Adreno OpenCL): expose the device's public libOpenCL.so. -->
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="true" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true">

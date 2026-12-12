@@ -96,6 +96,12 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+            // EXPERIMENT (Adreno OpenCL): the native build links against the
+            // device's /vendor/lib64/libOpenCL.so (pulled to the build host).
+            // AGP would otherwise copy that vendor library into the APK, where
+            // its DT_NEEDED libcutils.so cannot resolve for an app. Keep it out
+            // so the runtime loads the device's public libOpenCL.so instead.
+            excludes += "**/libOpenCL.so"
         }
     }
 }

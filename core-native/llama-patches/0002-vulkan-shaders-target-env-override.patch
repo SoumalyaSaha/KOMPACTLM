@@ -1,0 +1,33 @@
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index a905b7c..f1df198 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -352,7 +352,15 @@ void string_to_spv_func(std::string name, std::string in_path, std::string out_p
+     // coopmat2 and the maintenance1 GDN coopmat1 variants need SPIR-V 1.6 (vulkan1.3)
+     const bool needs_spv16 = name.find("_cm2") != std::string::npos ||
+                              name.find("gated_delta_net_f32_cm1") != std::string::npos;
+-    std::string target_env = needs_spv16 ? "--target-env=vulkan1.3" : "--target-env=vulkan1.2";
++    // Experiment-only: allow targeting an older SPIR-V/Vulkan env for devices that
++    // advertise apiVersion < 1.2 (Adreno 710 on Vulkan 1.1). See VULKAN_EXPERIMENT.md.
++    const char * target_env_override = std::getenv("GGML_VK_TARGET_ENV");
++    std::string target_env;
++    if (target_env_override != nullptr && target_env_override[0] != '\0') {
++        target_env = std::string("--target-env=") + target_env_override;
++    } else {
++        target_env = needs_spv16 ? "--target-env=vulkan1.3" : "--target-env=vulkan1.2";
++    }
+ 
+     #ifdef _WIN32
+         std::vector<std::string> cmd = {GLSLC, "-fshader-stage=compute", target_env, "\"" + in_path + "\"", "-o", "\"" + out_path + "\""};
+@@ -364,7 +372,10 @@ void string_to_spv_func(std::string name, std::string in_path, std::string out_p
+     // disable spirv-opt for bf16 shaders for https://github.com/ggml-org/llama.cpp/issues/15344
+     // disable spirv-opt for rope shaders for https://github.com/ggml-org/llama.cpp/issues/16860
+     // disable spirv-opt for dot2 shaders (spirv-opt doesn't recognize SPV_VALVE_mixed_float_dot_product capability)
+-    if (!coopmat && name.find("bf16") == std::string::npos && name.find("rope") == std::string::npos && name.find("_dot2") == std::string::npos) {
++    // disable spirv-opt for im2col: when targeting SPIR-V < 1.4, spirv-opt rejects the
++    // specialization-constant UConvert ("requires Kernel capability or SPV_AMD_gpu_shader_int16").
++    // im2col is only used by convolution models and is not needed for LLM inference.
++    if (!coopmat && name.find("bf16") == std::string::npos && name.find("rope") == std::string::npos && name.find("_dot2") == std::string::npos && name.find("im2col") == std::string::npos) {
+         cmd.push_back("-O");
+     }
+ 
