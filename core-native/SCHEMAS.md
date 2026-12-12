@@ -150,7 +150,11 @@ All keys optional:
    token list is kept and the rest of sequence 0 is removed with
    `llama_memory_seq_rm(memory, 0, common, -1)`. If the memory cannot remove a
    suffix (recurrent/M-RoPE model), the whole memory is cleared and the prefix
-   is re-decoded.
+   is re-decoded. The cached token list is a decoded watermark (v2 Step 0 #1): it
+   only ever contains tokens verified to be in the KV. It advances chunk by chunk
+   after each successful decode, and a cancel truncates it to the watermark (or
+   clears it together with the memory when the suffix cannot be removed), so a
+   cancelled prefill can never make the next turn reuse missing positions.
 4. The prompt is decoded in `nBatch`-sized chunks; logits are requested only for
    the final token.
 

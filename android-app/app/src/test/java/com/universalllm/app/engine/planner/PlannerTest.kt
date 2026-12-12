@@ -4,6 +4,7 @@ import com.universalllm.app.engine.gguf.Classifier
 import com.universalllm.app.engine.gguf.ModelClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -77,6 +78,23 @@ class PlannerTest {
         val measuredMiB = 154.7598
         val error = kotlin.math.abs(estimatedMiB - measuredMiB) / measuredMiB
         assertTrue("estimated=$estimatedMiB MiB error=${error * 100}%", error < 0.05)
+    }
+
+    /**
+     * Regression (v2 Step 0 #2): the activation factor is fractional (1.14) and must be
+     * applied in floating point. Multiplying a Long by `ACTIVATION_UBATCH_FACTOR.toLong()`
+     * silently truncates it to 1, which made the calibrated factor inert.
+     */
+    @Test
+    fun computeBufferAppliesTheFractionalActivationFactor() {
+        val info = Fixtures.qwen05b()
+        val vocab = info.vocabSize()!!
+        val logits = vocab * 256 * 4L
+        val activation = kotlin.math.round((896 + 4864) * 256 * 4.0 * Planner.ACTIVATION_UBATCH_FACTOR).toLong()
+
+        assertEquals(logits + activation, Planner.computeBufferBytes(info, ubatch = 256))
+        // The truncated form (factor -> 1) must not be what the planner returns.
+        assertNotEquals(logits + (896 + 4864) * 256 * 4L, Planner.computeBufferBytes(info, ubatch = 256))
     }
 
     /**

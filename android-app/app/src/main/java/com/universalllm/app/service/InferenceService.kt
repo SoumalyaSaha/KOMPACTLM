@@ -15,6 +15,7 @@ import android.os.Looper
 import android.util.Log
 import com.universalllm.app.engine.LoadedModel
 import com.universalllm.app.engine.NativeEngine
+import java.util.concurrent.Executors
 
 /**
  * Foreground service that owns the process while a model is loaded (BUILD_SPEC §8).
@@ -39,6 +40,13 @@ class InferenceService : Service() {
 
     private var watching = false
 
+    // Step 0 (#3): eject waits on the native engine mutex, which generate() holds for
+    // its whole duration. Service callbacks run on the main thread, so ejecting here
+    // risks an ANR; it always goes through this dedicated thread instead.
+    private val ejectExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ullm-eject").apply { isDaemon = true }
+    }
+
     override fun onCreate() {
         super.onCreate()
         createChannels()
@@ -47,10 +55,7 @@ class InferenceService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_EJECT -> {
-                val result = NativeEngine.eject()
-                LoadedModel.clear()
-                Log.i(TAG, "notification EJECT wasLoaded=${result.wasLoaded} ${result.ms} ms")
-                stopSelf()
+                ejectAsync(reason = null, alert = false)
                 return START_NOT_STICKY
             }
             else -> startForeground(NOTIFICATION_ID, buildOngoingNotification())
@@ -74,7 +79,40 @@ class InferenceService : Service() {
     override fun onDestroy() {
         watching = false
         handler.removeCallbacksAndMessages(null)
+        ejectExecutor.shutdown()
         super.onDestroy()
+    }
+
+    /** Eject off the main thread; state changes return to the main handler afterwards. */
+    private fun ejectAsync(reason: String?, alert: Boolean) {
+        try {
+            ejectExecutor.execute {
+                val result = try {
+                    NativeEngine.eject()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "eject failed: ${t.javaClass.simpleName}: ${t.message}")
+                    null
+                }
+                handler.post {
+                    LoadedModel.clear()
+                    if (result != null) {
+                        Log.i(
+                            TAG,
+                            if (reason == null) {
+                                "notification EJECT wasLoaded=${result.wasLoaded} ${result.ms} ms"
+                            } else {
+                                "auto-eject reason=\"$reason\" wasLoaded=${result.wasLoaded}"
+                            },
+                        )
+                        if (alert && result.wasLoaded && reason != null) postAlert(reason)
+                    }
+                    stopSelf()
+                }
+            }
+        } catch (t: Throwable) {
+            // Executor shut down during teardown; nothing sensible left to do.
+            Log.w(TAG, "cannot queue eject: ${t.javaClass.simpleName}: ${t.message}")
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -101,11 +139,7 @@ class InferenceService : Service() {
     }
 
     private fun autoEject(reason: String) {
-        val result = NativeEngine.eject()
-        LoadedModel.clear()
-        Log.i(TAG, "auto-eject reason=\"$reason\" wasLoaded=${result.wasLoaded}")
-        if (result.wasLoaded) postAlert(reason)
-        stopSelf()
+        ejectAsync(reason = reason, alert = true)
     }
 
     private fun buildOngoingNotification(): Notification {

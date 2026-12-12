@@ -403,6 +403,10 @@ Java_com_universalllm_app_Native_loadModel(JNIEnv * env, jobject /*thiz*/,
             return toJava(env, errorJson(error));
         }
 
+        // Quiesce first (Step 0 #4): a running generate() holds g.mu, so setting the
+        // atomic cancel before locking lets it abort this token instead of finishing
+        // the whole answer before the load can proceed.
+        g.cancel.store(true, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(g.mu);
         freeEngineLocked();
         g.cancel.store(false);
@@ -576,6 +580,9 @@ Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
             llama_memory_clear(memory, true);
             common = 0;
         }
+        // `cachedTokens` is the decoded watermark: it must never claim more than the KV
+        // holds. (The epoch is the loaded model; loadModel/eject clear it.)
+        g.cachedTokens.resize(common);
 
         int nPast = static_cast<int>(common);
         const Clock::time_point prefillStart = Clock::now();
@@ -593,11 +600,23 @@ Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
                 return toJava(env, errorJson("prompt decode failed (" + std::to_string(ret) + ")"));
             }
             nPast += chunk;
+            // Advance the watermark only after the chunk actually decoded.
+            g.cachedTokens.insert(g.cachedTokens.end(), promptTokens.begin() + static_cast<long>(i),
+                                  promptTokens.begin() + static_cast<long>(i + chunk));
             i += static_cast<size_t>(chunk);
         }
 
         if (wasCancelled) {
-            g.cachedTokens = promptTokens;
+            // The aborted chunk may have written part of its KV before the abort was
+            // observed, so drop everything from the watermark on. If the memory cannot
+            // remove a suffix (recurrent), clear it and the watermark together - the next
+            // turn then re-prefills from scratch instead of trusting missing positions.
+            if (!llama_memory_seq_rm(memory, 0, static_cast<llama_pos>(nPast), -1)) {
+                llama_memory_clear(memory, true);
+                g.cachedTokens.clear();
+            } else {
+                g.cachedTokens.resize(static_cast<size_t>(nPast));
+            }
             std::string json = "{\"v\":1,\"ok\":true,\"cancelled\":true";
             json += ",\"promptTokens\":" + std::to_string(promptTokens.size());
             json += ",\"generatedTokens\":0,\"prefillMs\":0,\"decodeMs\":0,\"tokPerSec\":0";
@@ -606,7 +625,6 @@ Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
         }
 
         const double prefillMs = msSince(prefillStart);
-        g.cachedTokens = promptTokens;
 
         // ---- sampler chain (§6.5) ----------------------------------------------------
         llama_sampler_chain_params chainParams = llama_sampler_chain_default_params();
@@ -661,7 +679,6 @@ Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
             }
 
             generated++;
-            g.cachedTokens.push_back(token);
 
             const int ret = decodeChunk(g.ctx, &token, 1, nPast, true);
             if (ret != 0) {
@@ -670,6 +687,8 @@ Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
                 freeEngineLocked();
                 return toJava(env, errorJson("decode failed (" + std::to_string(ret) + ")"));
             }
+            // Cache the token only once it is really in the KV.
+            g.cachedTokens.push_back(token);
             nPast++;
 
             // 5-second throughput windows: sustained tok/s, not a burst figure (§12 M2).
@@ -726,10 +745,12 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_universalllm_app_Native_eject(JNIEnv * env, jobject /*thiz*/) {
     try {
         const Clock::time_point start = Clock::now();
+        // Quiesce first (Step 0 #4): cancel before locking so a running generate()
+        // aborts promptly and releases g.mu for the free below.
+        g.cancel.store(true, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(g.mu);
 
         const bool wasLoaded = (g.ctx != nullptr) || (g.model != nullptr);
-        g.cancel.store(true);
         freeEngineLocked();
 
         const double ms = msSince(start);

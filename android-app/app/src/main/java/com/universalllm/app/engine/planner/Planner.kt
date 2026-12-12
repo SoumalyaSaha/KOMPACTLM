@@ -208,8 +208,10 @@ object Planner {
         val nFfn = estimateFfnWidth(info) ?: (nEmbd * 4)
 
         // f32 logits for a whole ubatch, plus the widest activation in both directions.
+        // ACTIVATION_UBATCH_FACTOR is fractional (1.14), so the product is done in Double and
+        // rounded once; multiplying a Long by `factor.toLong()` would truncate it to 1.
         val logits = vocab * ubatch * 4L
-        val activation = (nEmbd + nFfn) * ubatch * 4L * ACTIVATION_UBATCH_FACTOR.toLong()
+        val activation = kotlin.math.round((nEmbd + nFfn) * ubatch * 4.0 * ACTIVATION_UBATCH_FACTOR).toLong()
         return logits + activation
     }
 
@@ -342,7 +344,10 @@ object Planner {
 
         val computeBuffer = computeBufferBytes(info, ubatch)
         val overhead = computeBuffer + APP_OVERHEAD_BYTES
-        val overheadProvenance = if (computeBuffer > 0L) Provenance.Estimated else Provenance.Estimated
+        // The compute buffer is a formula estimate, not a device measurement; it stays
+        // `Estimated` until a load log is fed back into the planner. (The old expression was
+        // `if (computeBuffer > 0) Estimated else Estimated`, which could never be Measured.)
+        val overheadProvenance = Provenance.Estimated
 
         val kvPerToken = kvPerTokenBytes(info, kvType)
         if (kvPerToken == null) {

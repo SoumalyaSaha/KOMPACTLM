@@ -272,6 +272,7 @@ class RealEngine(
                 }
                 val tokensBefore = tokensGenerated
                 var pieces = 0L
+                var sinkStalled = false
                 val stats = withContext(Dispatchers.Default) {
                     NativeEngine.generate(nativeMessages, nativeParams) { piece ->
                         // Count live so the Task Manager gauge moves during the answer, then
@@ -279,11 +280,25 @@ class RealEngine(
                         pieces++
                         tokensGenerated = tokensBefore + pieces
                         // trySendBlocking keeps per-token ordering even if the collector is on
-                        // another dispatcher; it never blocks indefinitely (default 2 s).
-                        trySendBlocking(TokenEvent.Token(piece))
+                        // another dispatcher. If the collector is gone or stalled past the
+                        // timeout, do not drop tokens silently: stop the engine, and never let
+                        // the failure escape into JNI as an ambiguous cancel.
+                        val delivered = try {
+                            trySendBlocking(TokenEvent.Token(piece)).isSuccess
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        if (!delivered && !sinkStalled) {
+                            sinkStalled = true
+                            cancelGeneration()
+                        }
                     }
                 }
                 tokensGenerated = tokensBefore + stats.generatedTokens
+                if (sinkStalled) {
+                    trySend(TokenEvent.Error("Token stream was not consumed; generation stopped"))
+                    return@channelFlow
+                }
                 trySend(
                     TokenEvent.Done(
                         GenerationStats(
@@ -339,7 +354,12 @@ class RealEngine(
         val fileMiB = snapshot.rssFileBytes / MIB
         val totalMiB = snapshot.memTotalBytes / MIB
         val freeMiB = snapshot.memAvailableBytes / MIB
-        val modelMiB = if (LoadedModel.path != null) anonMiB else 0L
+        // UMA (Step 0 #6): GPU-pinned bytes live outside RssAnon but in the same RAM.
+        val modelMiB = if (LoadedModel.path != null) {
+            anonMiB + (LoadedModel.pinnedGpuBytes.coerceAtLeast(0L) / MIB)
+        } else {
+            0L
+        }
         val osMiB = (totalMiB - freeMiB - modelMiB).coerceAtLeast(0L)
         val seconds = if (previousTs > 0L) (snapshot.tsMs - previousTs) / 1000.0 else 0.0
         val majfltPerSec = if (seconds > 0.0) {

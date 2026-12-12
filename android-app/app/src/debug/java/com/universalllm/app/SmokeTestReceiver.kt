@@ -163,6 +163,25 @@ class SmokeTestReceiver : BroadcastReceiver() {
             }, "ullm-hf").start()
             return
         }
+        if (action == ACTION_SMOKE_CANCEL_TEST) {
+            // Step 0 regression: cancel during a long prefill, then generate again with the
+            // original prompt on the same load. The second output must equal the first
+            // (fresh-context) output exactly; a watermark that over-claims cached KV
+            // positions makes it diverge.
+            val model = intent.getStringExtra("model")
+            if (model.isNullOrBlank()) {
+                Log.e(TAG, "CANCEL_TEST: missing --es model")
+                return
+            }
+            Thread({
+                try {
+                    runCancelTest(context, model)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "CANCEL_TEST failed: ${t.javaClass.simpleName}: ${t.message}", t)
+                }
+            }, "ullm-cancel-test").start()
+            return
+        }
         if (action != ACTION_SMOKE && action != ACTION_SMOKE_CYCLE &&
             action != ACTION_SMOKE_SUSTAIN && action != ACTION_SMOKE_LOAD
         ) {
@@ -275,6 +294,49 @@ class SmokeTestReceiver : BroadcastReceiver() {
         val eject = NativeEngine.eject()
         Log.i(TAG, "eject: wasLoaded=${eject.wasLoaded} ${eject.ms} ms ${rssLine()}")
         Log.i(TAG, "SMOKE done in ${SystemClock.elapsedRealtime() - started} ms")
+    }
+
+    private fun runCancelTest(context: Context, path: String) {
+        val model = resolveModel(context, path)
+        val threads = CpuInfo.read(cap = 4).performanceCores
+        val base = "Say hello in five words."
+        val filler = StringBuilder(base).append(" ").append("The sea is wide and deep and calm. ".repeat(140)).toString()
+        fun gen(prompt: String): Pair<String, NativeEngine.GenStats> {
+            val text = StringBuilder()
+            val stats = NativeEngine.generate(
+                messages = listOf(NativeEngine.Message("user", prompt)),
+                params = NativeEngine.Params(maxTokens = 32, temperature = 0.0f),
+            ) { piece -> text.append(piece) }
+            return text.toString() to stats
+        }
+
+        val load = NativeEngine.load(
+            model.absolutePath,
+            NativeEngine.Config(nCtx = 4096, nBatch = 256, nThreads = threads, nThreadsBatch = threads, kvType = "q8_0"),
+        )
+        Log.i(TAG, "CANCEL_TEST load: ${load.loadMs} ms ctx=${load.ctx}")
+
+        val (first, s1) = gen(base)
+        Log.i(TAG, "CANCEL_TEST gen1 prompt=${s1.promptTokens} gen=${s1.generatedTokens} text=\"$first\"")
+
+        // Long prompt whose prefill spans several chunks; cancel shortly after it starts.
+        var s2: NativeEngine.GenStats? = null
+        val worker = Thread({
+            val (_, stats) = gen(filler)
+            s2 = stats
+        }, "ullm-cancel-gen")
+        worker.start()
+        Thread.sleep(700)
+        NativeEngine.cancel()
+        worker.join(60_000)
+        Log.i(TAG, "CANCEL_TEST gen2 cancelled=${s2?.cancelled} generated=${s2?.generatedTokens} kvReused=${s2?.kvReused}")
+
+        val (third, s3) = gen(base)
+        Log.i(TAG, "CANCEL_TEST gen3 prompt=${s3.promptTokens} gen=${s3.generatedTokens} kvReused=${s3.kvReused} text=\"$third\"")
+        Log.i(TAG, "CANCEL_TEST ${if (third == first) "PASS identical" else "FAIL diverged"}")
+
+        val eject = NativeEngine.eject()
+        Log.i(TAG, "CANCEL_TEST eject: wasLoaded=${eject.wasLoaded} ${eject.ms} ms")
     }
 
     private fun runCycle(context: Context, path: String, cycles: Int) {
@@ -764,5 +826,6 @@ class SmokeTestReceiver : BroadcastReceiver() {
         const val ACTION_SMOKE_ENGINE = "com.universalllm.app.SMOKE_ENGINE"
         const val ACTION_SMOKE_EJECT = "com.universalllm.app.SMOKE_EJECT"
         const val ACTION_SMOKE_TELEMETRY = "com.universalllm.app.SMOKE_TELEMETRY"
+const val ACTION_SMOKE_CANCEL_TEST = "com.universalllm.app.SMOKE_CANCEL_TEST"
     }
 }
