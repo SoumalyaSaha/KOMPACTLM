@@ -1721,3 +1721,32 @@ LOW: prompt=36 generated=32 prefill=13,818.5 ms decode=29,934.5 ms tokPerSec=1.0
 LOW answered directly and coherently. The DEFAULT run's stats line was lost from the logcat
 ring buffer before it could be read (its text stream began with a think block), so the
 DEFAULT-vs-LOW numbers are incomplete `[U]` and must be re-run.
+
+### 14.5 Render batch-drop + 2,000-turn re-measure; reasoning DEFAULT vs LOW
+
+Render fix: the cap loop now batch-drops by the estimated overage/average instead of one item
+per re-render. 199/199 host tests green.
+
+Re-measure at 2,000 turns (same harness, 15 runs):
+`p50=96 ms p95=221 ms` all=[84,86,86,88,88,90,91,96,98,111,112,124,134,155,221]
+stages={score=12, supersede=33, sections=5, select=4, render=27}
+
+The previous run was p50 90 / p95 121 with render 27. Render did not change, so the batch-drop
+did not address the cost, and the p95 difference is run-to-run variance (p50 barely moved,
+96 vs 90). **The adopted 2,000-turn gate (<=150 ms) is therefore NOT robustly met**: two runs
+measured 121 and 221 ms. The 600-turn gate (<=100 ms) is met (63 ms). Next: reduce supersede
+and render, or cap the pool lower, then re-measure with more runs.
+
+Inkling DEFAULT vs LOW (ctx 1024, maxTokens 32, same prompt, log capture fixed):
+
+| effort | prefill | decode | tok/s | text |
+|---|---|---|---|---|
+| DEFAULT | 14,157.5 ms | 29,923.4 ms | 1.0694 | "The capital of France is Paris.<|im_end|>..." |
+| LOW | 15,713.3 ms | 30,958.2 ms | 1.0337 | same |
+
+Neither run emitted a ` thinking` block, so **no mechanism fired**: DEFAULT has no budget, and
+LOW's 128-token budget never engaged because Inkling's reasoning appears as plain
+"Thinking Process:" prose rather than think-delimited tokens. Token-budget enforcement cannot
+detect that; capability detection should treat a template with no think markers as
+"budget unavailable" and say so to the UI. Both answers were coherent and identical
+(PASS on correctness, no measurable effect from LOW).

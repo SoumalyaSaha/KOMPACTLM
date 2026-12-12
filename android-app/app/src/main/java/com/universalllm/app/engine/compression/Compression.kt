@@ -317,7 +317,12 @@ class DeterministicContextCompressor(
                 rendered = rendered.copy(renderedTokens = tokens)
                 break
             }
-            keep = keep.dropLast(1) // selection order is density order: drop the weakest
+            // Batch-drop instead of one item per re-render: selection order is density
+            // order, so the tail is the weakest. Estimate from the average cost per item.
+            val over = (tokens - cfg.memoryTokenBudget).toDouble()
+            val average = tokens.toDouble() / keep.size.coerceAtLeast(1)
+            val dropCount = max(1, ceil(over / average).toInt()).coerceAtMost(keep.size)
+            keep = keep.dropLast(dropCount)
         }
         stage["render"] = (System.nanoTime() - mark) / 1_000_000
         lastStageMs = stage
