@@ -123,7 +123,10 @@ object GgufParser {
                 d++
             }
             val type = r.u32().toInt()
-            if (type !in 0..40) throw CorruptSignal("tensor '$name' has unknown type $type", r.pos.toLong())
+            // Range check only: tensor sizes come from the offsets, so any type the pinned
+            // ggml defines is acceptable. The pin's enum ends at F8_E4M3 = 43 (COUNT = 44);
+            // 41 Q1_0, 42 Q2_0 and 43 F8_E4M3 are used by newer mixes (unsloth UD files).
+            if (type !in 0..43) throw CorruptSignal("tensor '$name' has unknown type $type", r.pos.toLong())
             val offset = r.u64()
             if (offset < 0) throw CorruptSignal("tensor '$name' has negative offset", r.pos.toLong())
             raw.add(RawTensor(name, dims, type, offset))
