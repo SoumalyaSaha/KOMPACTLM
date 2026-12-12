@@ -144,9 +144,10 @@ class SmokeTestReceiver : BroadcastReceiver() {
             Thread({
                 try {
                     val turns = ArrayList<ChatTurn>()
+                    val turnCount = intent.getIntExtra("turns", 600)
                     val words = ("the planner keeps context within the budget and records provenance "
                         + "for each retained item while the streamer pages experts").split(" ")
-                    for (i in 1..600) {
+                    for (i in 1..turnCount) {
                         val text = (1..30).joinToString(" ") { words[(i + it) % words.size] } +
                             " turn $i must keep detail $i and never exceed 600 tokens"
                         turns.add(
@@ -161,10 +162,15 @@ class SmokeTestReceiver : BroadcastReceiver() {
                     val times = ArrayList<Long>()
                     var projected = 0
                     var lastStages: Map<String, Long> = emptyMap()
+                    val indexTimes = ArrayList<Long>()
                     runBlocking {
-                        repeat(15) {
+                        repeat(15) { round ->
                             val c = DeterministicContextCompressor()
-                            for (t in turns) c.indexTurn(t)
+                            for (t in turns) {
+                                val s = System.nanoTime()
+                                c.indexTurn(t)
+                                if (round == 0) indexTimes.add((System.nanoTime() - s) / 1000) // microseconds
+                            }
                             val started = System.nanoTime()
                             val r = c.maybeCompress(
                                 CompressionRequest(
@@ -178,7 +184,9 @@ class SmokeTestReceiver : BroadcastReceiver() {
                         }
                     }
                     times.sort()
-                    Log.i(TAG, "COMPRESS p50=${times[times.size / 2]} ms p95=${times[(times.size * 95) / 100]} ms " +
+                    indexTimes.sort()
+                    Log.i(TAG, "INDEX perTurn us p50=${indexTimes[indexTimes.size / 2]} p95=${indexTimes[(indexTimes.size * 95) / 100]} max=${indexTimes.last()} n=${indexTimes.size}")
+                    Log.i(TAG, "COMPRESS turns=$turnCount p50=${times[times.size / 2]} ms p95=${times[(times.size * 95) / 100]} ms " +
                         "max=${times.last()} ms all=$times blockTokens=$projected turns=${turns.size} lastStages=$lastStages")
                 } catch (t: Throwable) {
                     Log.e(TAG, "COMPRESS failed: ${t.javaClass.simpleName}: ${t.message}", t)

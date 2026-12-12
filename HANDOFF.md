@@ -1672,3 +1672,22 @@ lastStages={score=6, supersede=16, sections=6, select=9, render=11}
 
 p50 97 -> 49, p95 146 -> 62. 192/192 host tests green. No single stage dominates any more;
 the gate decision (>5 ms) is now a policy question to settle with this data, not a profiling gap.
+
+### 14.4 Gate proposal evaluation (2026-12-12)
+
+Proposal under test: trigger p95 <= 100 ms at 600 turns, per-turn incremental indexing
+<= 5 ms, bounded growth to 2,000 turns. Measured on RMX3990 (15 trigger runs each, indexing
+over the first indexing pass):
+
+| turns | index p50 | index p95 | index max | trigger p50 | trigger p95 | trigger max | last stages |
+|---|---|---|---|---|---|---|---|
+| 600 | 1.86 ms | 2.49 ms | 4.42 ms | 48 ms | **63 ms** | 63 ms | score 5, supersede 13, sections 2, select 8, render 10 |
+| 2,000 | 1.61 ms | 1.96 ms | 12.90 ms | 90 ms | **121 ms** | 121 ms | score 7, supersede 29, sections 2, select 3, render 27 |
+
+**Verdict: 2 of 3 hold.** Per-turn indexing holds comfortably (p95 2.49 / 1.96 ms vs 5 ms).
+Trigger p95 holds at 600 turns (63 ms) but **misses the 100 ms proposal at 2,000 turns
+(121 ms)**. Growth is sublinear (1.9x p95 for 3.3x turns; the candidate pool is capped), but
+the bound as written does not hold. The two stages that grew are supersede (13 -> 29 ms) and
+render (10 -> 27 ms) - render includes the re-render loop that drops items one at a time until
+the block fits, which is O(n^2) in the number of dropped items. Next fix if the gate is
+adopted: single-pass render with a proportional drop, then supersede.
