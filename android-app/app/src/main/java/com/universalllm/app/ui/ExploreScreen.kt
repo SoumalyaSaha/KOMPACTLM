@@ -139,10 +139,45 @@ fun ExploreScreen(factory: AppViewModelFactory) {
         contentPadding = PaddingValues(bottom = 8.dp)
       ) {
         items(results, key = { it.repoId }) { model ->
-          ModelSummaryRow(model, capabilities[model.repoId].orEmpty(), onClick = { vm.select(model.repoId) })
+          ModelSummaryRow(
+            model,
+            (model.capabilities + capabilities[model.repoId].orEmpty()).distinct(),
+            onClick = { vm.select(model.repoId) }
+          )
+        }
+        item { CapabilityLegend() }
+      }
+    }
+  }
+}
+
+/** Decodes the marks on model rows; they describe the model, not phone compatibility. */
+@Composable
+fun CapabilityLegend(modifier: Modifier = Modifier) {
+  Column(modifier.padding(top = 12.dp)) {
+    androidx.compose.material3.HorizontalDivider()
+    androidx.compose.foundation.layout.FlowRow(
+      Modifier.padding(vertical = 8.dp),
+      horizontalArrangement = Arrangement.spacedBy(16.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      listOf(
+        Icons.Filled.Visibility to "Image input",
+        Icons.Filled.AutoAwesome to "Image generation",
+        Icons.Filled.Build to "Tool calling",
+        Icons.Filled.Psychology to "Reasoning",
+      ).forEach { (icon, label) ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          Icon(icon, null, Modifier.size(15.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+          Text(" $label", style = MaterialTheme.typography.labelSmall)
         }
       }
     }
+    Text(
+      "Badges don't imply phone compatibility.",
+      style = MaterialTheme.typography.labelSmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
   }
 }
 

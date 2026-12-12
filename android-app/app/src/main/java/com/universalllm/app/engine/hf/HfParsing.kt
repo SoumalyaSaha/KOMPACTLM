@@ -67,11 +67,13 @@ object HfParsing {
         "conversational" to "Chat",
         "chat" to "Chat",
         "tool-use" to "Tool use",
+        "function-calling" to "Tool use",
         "code" to "Code",
         "math" to "Math",
         "reasoning" to "Reasoning",
         "multilingual" to "Multilingual",
         "vision" to "Vision",
+        "image-text-to-text" to "Vision",
     )
 
     fun parseSearch(json: JsonValue): List<HfSearchItem> {
@@ -148,6 +150,7 @@ object HfParsing {
                 ?.let { RelativeTime.ago(it, nowEpochMs) }
                 ?: "unknown",
             staffPick = StaffPicks.isStaffPick(item.repoId),
+            capabilities = capabilityLabels(item.tags + listOfNotNull(item.pipelineTag)),
         )
 
     /**
@@ -155,6 +158,14 @@ object HfParsing {
      * with `full=true` (verified against the live API). Rather than show a blank line, derive
      * a short honest subtitle from the capability tags the API does return.
      */
+    /** Capability labels for a set of tags, e.g. ["Vision", "Reasoning"]. */
+    fun capabilityLabels(tags: List<String>): List<String> {
+        val haystack = tags.map { it.lowercase() }.toSet()
+        val labels = LinkedHashSet<String>()
+        CAPABILITY_LABELS.forEach { (tag, label) -> if (tag in haystack) labels += label }
+        return labels.toList()
+    }
+
     fun describe(item: HfSearchItem): String {
         val haystack = (item.tags + listOfNotNull(item.pipelineTag))
             .map { it.lowercase() }

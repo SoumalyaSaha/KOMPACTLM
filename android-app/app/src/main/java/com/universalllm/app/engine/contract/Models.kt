@@ -25,6 +25,11 @@ data class ModelSummary(
     /** "3 days ago", "2 months ago", or "unknown" when the API has no timestamp. */
     val updatedAgo: String,
     val staffPick: Boolean,
+    /**
+     * Capability labels derived from the repo's HF tags at search time (e.g. "Vision",
+     * "Tool calling", "Reasoning"). They describe the model, not this phone.
+     */
+    val capabilities: List<String> = emptyList(),
 )
 
 data class GgufFile(

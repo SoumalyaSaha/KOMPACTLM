@@ -189,6 +189,14 @@ class HfParsingTest {
     }
 
     @Test
+    fun searchRowsCarryCapabilityLabelsForTheExploreIcons() {
+        val labels = HfParsing.capabilityLabels(listOf("gguf", "vision", "reasoning", "tool-use"))
+        assertEquals(listOf("Tool use", "Reasoning", "Vision"), labels)
+        assertEquals(listOf("Vision"), HfParsing.capabilityLabels(listOf("image-text-to-text")))
+        assertTrue(HfParsing.capabilityLabels(listOf("gguf")).isEmpty())
+    }
+
+    @Test
     fun architectureAndCapabilitiesAreDerivedHonestly() {
         val info = HfRepoInfo(
             repoId = "org/coder-chat",
