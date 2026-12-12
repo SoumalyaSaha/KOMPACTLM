@@ -34,6 +34,7 @@
 
 #include "json.h"
 #include "llama.h"
+#include "chat.h" // common chat templates: kwargs (reasoning effort) and tools
 
 namespace {
 
@@ -246,11 +247,52 @@ bool parseGenerateRequest(const std::string & messagesJson,
 
 // ---- chat template ----------------------------------------------------------------------
 
+// Reasoning effort mapping shared by the template path: DEFAULT passes nothing.
+void effortKwargs(const std::string & effort, common_chat_templates_inputs & inputs) {
+    if (effort == "default") return;
+    inputs.enable_thinking = effort != "off";
+    if (effort == "off") inputs.chat_template_kwargs["reasoning_effort"] = "none";
+    else inputs.chat_template_kwargs["reasoning_effort"] = effort;
+}
+
 bool applyChatTemplate(llama_model * model,
                        const std::vector<Message> & messages,
                        std::string & out,
                        bool & usedFallback,
-                       std::string & error) {
+                       std::string & error,
+                       const std::string & effort = "default",
+                       std::vector<common_chat_tool> tools = {}) {
+    usedFallback = false;
+
+    // Preferred path: llama.cpp's own Jinja chat machinery, which understands template
+    // kwargs (reasoning effort) and tool schemas. Falls back to the C API below.
+    try {
+        static common_chat_templates_ptr cached;
+        static const llama_model * cachedModel = nullptr;
+        if (!cached || cachedModel != model) {
+            cached = common_chat_templates_init(model, "");
+            cachedModel = model;
+        }
+        if (cached) {
+            common_chat_templates_inputs inputs;
+            for (const auto & m : messages) {
+                common_chat_msg msg;
+                msg.role = m.role;
+                msg.content = m.content;
+                inputs.messages.push_back(std::move(msg));
+            }
+            inputs.use_jinja = true;
+            inputs.add_generation_prompt = true;
+            inputs.tools = std::move(tools);
+            effortKwargs(effort, inputs);
+            const common_chat_params params = common_chat_templates_apply(cached.get(), inputs);
+            out = params.prompt.str();
+            if (!out.empty()) return true;
+        }
+    } catch (...) {
+        // fall through to the C API
+    }
+
     std::vector<llama_chat_message> chat;
     chat.reserve(messages.size());
     for (const auto & m : messages) {
@@ -682,21 +724,11 @@ Java_com_universalllm_app_Native_generate(JNIEnv * env, jobject /*thiz*/,
         int dropped = 0;
         std::vector<llama_token> promptTokens;
         {
-            // OFF on a template with an on/off switch: use the model's own marker.
-            if (cfg.reasoningEffort == "off") {
-                const char * tmpl = llama_model_chat_template(g.model, nullptr);
-                if (tmpl != nullptr && std::string(tmpl).find("enable_thinking") != std::string::npos) {
-                    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
-                        if (it->role == "user") {
-                            it->content += " /no_think";
-                            break;
-                        }
-                    }
-                }
-            }
             std::string prompt;
             bool fallback = false;
-            if (!applyChatTemplate(g.model, messages, prompt, fallback, error)) {
+            // Reasoning effort now goes through the template kwargs (common chat machinery);
+            // OFF sets enable_thinking=false, so no "/no_think" text injection is needed.
+            if (!applyChatTemplate(g.model, messages, prompt, fallback, error, cfg.reasoningEffort)) {
                 return toJava(env, errorJson(error));
             }
             if (!tokenizeText(vocab, prompt, true, promptTokens, error)) {

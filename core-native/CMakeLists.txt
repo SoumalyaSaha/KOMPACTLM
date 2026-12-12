@@ -34,7 +34,7 @@ set(LLAMA_BUILD_TOOLS          OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES       OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER         OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_APP            OFF CACHE BOOL "" FORCE)
-set(LLAMA_BUILD_COMMON         OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_COMMON         ON  CACHE BOOL "" FORCE)  # chat templates with kwargs + tools
 set(LLAMA_CURL                 OFF CACHE BOOL "" FORCE)
 # Report "1.1.1", not "1.1.1-dev", so the pinned tag is visible at runtime.
 set(LLAMA_BUILD_IS_DEV         OFF CACHE BOOL "" FORCE)
@@ -54,7 +54,9 @@ add_subdirectory(llama.cpp llama.cpp)
 # ---------------------------------------------------------------------------
 add_library(universal_llm SHARED jni/universal_llm.cpp)
 
-target_link_libraries(universal_llm PRIVATE llama)
+target_link_libraries(universal_llm PRIVATE llama llama-common)
+# common's headers (chat.h) are not exported by its target.
+target_include_directories(universal_llm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/common)
 
 # liblog: llama.cpp's own logging goes to stderr, which Android discards for apps. It is
 # routed to logcat from the JNI layer so the load log is available as evidence (§6.4).

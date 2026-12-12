@@ -1750,3 +1750,34 @@ LOW's 128-token budget never engaged because Inkling's reasoning appears as plai
 detect that; capability detection should treat a template with no think markers as
 "budget unavailable" and say so to the UI. Both answers were coherent and identical
 (PASS on correctness, no measurable effect from LOW).
+
+### 16. Template-kwargs plumbing (2026-12-12)
+
+**Spike decision: link llama.cpp's common chat machinery.** Evidence: `chat.cpp` already
+depends on jinja, peg-parser, auto-parser, json-schema, sampling, parsers and common.cpp, so a
+"minimal subset" is most of common anyway; `common_chat_templates_inputs` already carries
+`tools`, `tool_choice`, `parallel_tool_calls`, `enable_thinking` and
+`chat_template_kwargs` (which is how `reasoning_effort` reaches any family's template) - so it
+also unblocks the tool-calling tier. Pin-bump risk: none (same pin, build flags only).
+Rendering Jinja ourselves was rejected: no tools support and a large correctness surface.
+
+Cost: `LLAMA_BUILD_COMMON=ON`, link `llama-common`, add `common` to the include path.
+APK size delta: **74,135,248 -> 77,154,707 B (+3,019,459 B, +2.88 MiB)**.
+
+`applyChatTemplate` now uses `common_chat_templates_init/apply` (cached per model) with
+effort kwargs - DEFAULT passes nothing, OFF sets `enable_thinking=false` +
+`reasoning_effort=none`, LOW/MEDIUM/HIGH set `reasoning_effort` - and falls back to the C API.
+The `/no_think` text injection was removed (OFF is now a real template kwarg).
+
+Inkling re-run (ctx 1024, maxTokens 48, same prompt):
+
+| effort | prompt tokens | decode | tok/s | result |
+|---|---|---|---|---|
+| DEFAULT | 25 | 42,818.9 ms | 1.121 | reasoned in prose; did NOT reach the answer within 48 tokens |
+| LOW | 36 | 43,604.6 ms | 1.101 | direct coherent answer |
+| HIGH | 36 | 42,433.7 ms | 1.131 | direct coherent answer |
+
+Effort now demonstrably reaches the template (prompt token counts differ, DEFAULT reasons and
+LOW/HIGH answer directly). LOW and HIGH are not yet distinguishable at this cap - the template's
+effort float differs, but 48 tokens is too short to show it; a longer cap is needed to grade
+the levels. 200/200 host tests green.
