@@ -18,6 +18,9 @@ enum class ReasoningMechanism {
 
     /** No template control: enforced with a think-token budget during generation. */
     TOKEN_BUDGET,
+
+    /** Nothing to control: no template variable and no think markers. UI disables the toggle. */
+    UNAVAILABLE,
 }
 
 /**
@@ -29,6 +32,8 @@ data class ReasoningCapability(
     val mechanism: ReasoningMechanism,
     val supportsLevels: Boolean,
     val source: String,
+    /** User-facing explanation when the control is disabled; empty when it is usable. */
+    val reason: String = "",
 )
 
 /**
@@ -46,10 +51,16 @@ object ReasoningCapabilityDetector {
         if (template.contains("enable_thinking") || meta.containsKey("enable_thinking")) {
             return ReasoningCapability(ReasoningMechanism.TEMPLATE_ONOFF, supportsLevels = false, source = "template")
         }
+        // Think *markers* in the template only (never prose prefixes like "Thinking Process:").
         if (template.contains("think") || meta["reasoning"] == "1") {
             return ReasoningCapability(ReasoningMechanism.TOKEN_BUDGET, supportsLevels = false, source = "metadata")
         }
-        return ReasoningCapability(ReasoningMechanism.TOKEN_BUDGET, supportsLevels = false, source = "unknown")
+        return ReasoningCapability(
+            ReasoningMechanism.UNAVAILABLE,
+            supportsLevels = false,
+            source = "unknown",
+            reason = "This model exposes no reasoning control (no template switch and no think markers).",
+        )
     }
 
     /** Token budget per effort; -1 means "no budget" (template decides). */

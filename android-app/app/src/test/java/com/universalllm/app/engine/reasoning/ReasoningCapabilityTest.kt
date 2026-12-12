@@ -41,11 +41,25 @@ class ReasoningCapabilityTest {
     }
 
     @Test
-    fun unknownModelFallsBackToBudgetAndIsHonestAboutIt() {
+    fun unknownModelWithoutMarkersIsUnavailableAndExplained() {
         val cap = ReasoningCapabilityDetector.detect(null)
-        assertEquals(ReasoningMechanism.TOKEN_BUDGET, cap.mechanism)
+        assertEquals(ReasoningMechanism.UNAVAILABLE, cap.mechanism)
         assertFalse(cap.supportsLevels)
         assertEquals("unknown", cap.source)
+        assertTrue("UI needs an explanation when disabled", cap.reason.isNotEmpty())
+    }
+
+    /** The real Inkling template from the shipped GGUF: it declares reasoning_effort levels. */
+    @Test
+    fun realInklingTemplateReportsLevels() {
+        val template = javaClass.classLoader!!
+            .getResourceAsStream("inkling-chat-template.txt")!!
+            .bufferedReader().readText()
+        val cap = ReasoningCapabilityDetector.detect(template)
+        assertEquals(ReasoningMechanism.TEMPLATE_LEVELS, cap.mechanism)
+        assertTrue(cap.supportsLevels)
+        assertEquals("template", cap.source)
+        assertTrue(cap.reason.isEmpty())
     }
 
     @Test
