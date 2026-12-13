@@ -248,6 +248,20 @@ class SmokeTestReceiver : BroadcastReceiver() {
             }, "ullm-hf").start()
             return
         }
+        if (action == ACTION_SMOKE_SESSION) {
+            // Step 0 (broken-bolt): does a later short prompt inherit an earlier turn's
+            // context? B runs after A in one load; C runs the same prompt after a reload.
+            val model = intent.getStringExtra("model")
+            if (model.isNullOrBlank()) { Log.e(TAG, "SESSION: missing --es model"); return }
+            Thread({
+                try {
+                    runSessionSwitch(context, model)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "SESSION failed: ${t.javaClass.simpleName}: ${t.message}", t)
+                }
+            }, "ullm-session").start()
+            return
+        }
         if (action == ACTION_SMOKE_CANCEL_TEST) {
             // Step 0 regression: cancel during a long prefill, then generate again with the
             // original prompt on the same load. The second output must equal the first
@@ -406,6 +420,32 @@ class SmokeTestReceiver : BroadcastReceiver() {
         val eject = NativeEngine.eject()
         Log.i(TAG, "eject: wasLoaded=${eject.wasLoaded} ${eject.ms} ms ${rssLine()}")
         Log.i(TAG, "SMOKE done in ${SystemClock.elapsedRealtime() - started} ms")
+    }
+
+    private fun runSessionSwitch(context: Context, path: String) {
+        val model = resolveModel(context, path)
+        val threads = CpuInfo.read(cap = 4).performanceCores
+        fun gen(prompt: String, max: Int): Pair<String, NativeEngine.GenStats> {
+            val text = StringBuilder()
+            val stats = NativeEngine.generate(
+                messages = listOf(NativeEngine.Message("user", prompt)),
+                params = NativeEngine.Params(maxTokens = max, temperature = 0.0f),
+            ) { piece -> text.append(piece) }
+            return text.toString() to stats
+        }
+        val config = NativeEngine.Config(nCtx = 2048, nBatch = 256, nThreads = threads, nThreadsBatch = threads)
+        Log.i(TAG, "SESSION load: ${NativeEngine.load(model.absolutePath, config).loadMs} ms")
+
+        val (a, sa) = gen("How do I fix a broken bolt on a bicycle?", 24)
+        Log.i(TAG, "SESSION A kvReused=${sa.kvReused} prompt=${sa.promptTokens} gen=${sa.generatedTokens} text=\"$a\"")
+        val (b, sb) = gen("Reply OK", 16)
+        Log.i(TAG, "SESSION B kvReused=${sb.kvReused} prompt=${sb.promptTokens} gen=${sb.generatedTokens} text=\"$b\"")
+
+        Log.i(TAG, "SESSION eject: ${NativeEngine.eject().ms} ms")
+        Log.i(TAG, "SESSION reload: ${NativeEngine.load(model.absolutePath, config).loadMs} ms")
+        val (c, sc) = gen("Reply OK", 16)
+        Log.i(TAG, "SESSION C kvReused=${sc.kvReused} prompt=${sc.promptTokens} gen=${sc.generatedTokens} text=\"$c\"")
+        Log.i(TAG, "SESSION eject: ${NativeEngine.eject().ms} ms")
     }
 
     private fun runCancelTest(context: Context, path: String) {
@@ -950,5 +990,6 @@ private val GgmlTypeNames = mapOf(
 )
         const val ACTION_SMOKE_TELEMETRY = "com.universalllm.app.SMOKE_TELEMETRY"
 const val ACTION_SMOKE_CANCEL_TEST = "com.universalllm.app.SMOKE_CANCEL_TEST"
+const val ACTION_SMOKE_SESSION = "com.universalllm.app.SMOKE_SESSION"
     }
 }
